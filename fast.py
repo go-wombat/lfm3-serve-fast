@@ -58,7 +58,8 @@ def rms(layer, x, residual=None):
 
 
 class Runner:
-    def __init__(self, model, capacity):
+    def __init__(self, model, capacity, shortlist=False):
+        self.shortlist = Shortlist(model.lm_head.weight) if shortlist else None
         self.model = model
         self.capacity = capacity
         config = model.config
@@ -186,7 +187,10 @@ class Runner:
             x = rms(layer.post_ffn_norm, layer.feed_forward(rms(layer.ffn_norm, x)), x)
         if not need_logits:
             return None
-        logits = self.model.lm_head(body.embedding_norm(x[:, -1:]))
+        hidden = body.embedding_norm(x[:, -1:])
+        if self.shortlist is not None:
+            return self.shortlist(hidden)
+        logits = self.model.lm_head(hidden)
         return logits.argmax(dim=-1)
 
     def step(self):
@@ -250,3 +254,49 @@ class Runner:
                 self.graph.replay()
             ids.append(self.token.item())
         return ids, first_time - start, perf_counter() - first_time
+
+
+@triton.jit
+def _score(X, W, Scale, Scores, D: tl.constexpr, ROWS: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, D // 2)
+    x0 = tl.load(X + cols).to(tl.float32)
+    x1 = tl.load(X + cols + D // 2).to(tl.float32)
+    w = tl.load(W + rows[:, None] * (D // 2) + cols[None, :]).to(tl.int32)
+    lo = (w & 15).to(tl.float32) - 8.0
+    hi = (w >> 4).to(tl.float32) - 8.0
+    scores = tl.sum(lo * x0[None, :] + hi * x1[None, :], axis=1) * tl.load(Scale + rows)
+    tl.store(Scores + rows, scores)
+
+
+class Shortlist:
+    """Rank vocabulary rows in INT4, then rescore candidates with original weights."""
+
+    @torch.inference_mode()
+    def __init__(self, weight):
+        self.weight = weight
+        rows, width = weight.shape
+        if rows % 4 or width != 2048:
+            raise ValueError("Expected LFM3 vocabulary projection dimensions")
+        self.packed = torch.empty(
+            (rows, width // 2), device=weight.device, dtype=torch.uint8
+        )
+        self.scale = torch.empty(rows, device=weight.device, dtype=torch.float32)
+        self.scores = torch.empty_like(self.scale)
+        for i in range(0, rows, 4096):
+            part = weight[i : i + 4096].float()
+            scale = part.abs().amax(1).clamp_min_(1e-12) / 7
+            self.scale[i : i + 4096].copy_(scale)
+            q = ((part / scale[:, None]).round().clamp_(-7, 7) + 8).to(torch.uint8)
+            self.packed[i : i + 4096].copy_(
+                q[:, : width // 2] | (q[:, width // 2 :] << 4)
+            )
+
+    def __call__(self, x):
+        rows, width = self.weight.shape
+        _score[(rows // 4,)](
+            x, self.packed, self.scale, self.scores, width, 4, num_warps=4
+        )
+        candidates = self.scores.topk(128, sorted=False).indices.sort().values
+        scores = torch.mv(self.weight.index_select(0, candidates), x.flatten())
+        return candidates.gather(0, scores.argmax().view(1)).view(1, 1)

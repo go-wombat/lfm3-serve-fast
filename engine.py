@@ -171,6 +171,11 @@ def main():
     parser.add_argument(
         "--prompt", help="Generate a chat answer instead of benchmarking"
     )
+    parser.add_argument(
+        "--shortlist",
+        action="store_true",
+        help="Approximate vocabulary search with INT4 ranking and BF16 rescoring",
+    )
     args = parser.parse_args()
     if min(*args.lengths, args.output_tokens, args.repeats, args.prefill_chunk) < 1:
         parser.error(
@@ -209,7 +214,7 @@ def main():
     if args.backend != "reference":
         from fast import Runner
 
-        runner = Runner(model, capacity)
+        runner = Runner(model, capacity, shortlist=args.shortlist)
         if args.backend == "graph":
             runner.capture()
         run = runner.generate

@@ -52,3 +52,21 @@ Same GPU and standalone Docker benchmark as above, comparing the graph runner im
 | 32,768 | 2,290 → 2,144 ms | 96.5 → 101.0 |
 
 Two timed repetitions per case except the final 32K result, which is a five-run median. An earlier two-run measurement there gave 2,148 ms and 88.6 tok/s. Long-context decode varied between runs. The selected kernel matched all 64 reference IDs at input lengths 255, 256, 257, 1,024, 8,192 and 32,768.
+
+## Faster greedy output projection
+
+Use `run --shortlist --lengths 1024 8192 32768 --output-tokens 64 --repeats 3 --verify` with the Docker function above.
+
+The output projection normally reads the entire BF16 vocabulary matrix for every token. With `--shortlist`, a Triton kernel ranks tokens using a packed INT4 copy with one scale per vocabulary row. The runner recomputes the best 128 scores using the original weights. This follows the two-stage idea in [HiRE](https://arxiv.org/abs/2402.09360). Input embeddings and the body of the model are unchanged.
+
+The extra copy costs about 126 MiB of VRAM. Search is approximate. A winning token can fall outside the shortlist, and the smaller projection can round differently. The option is off by default. Use the graph or eager backend.
+
+Single-sequence measurements on the same RTX PRO 2000. Both shortlist variants used three timed repeats after warmup. The baseline comes from the preceding section.
+
+| Input | Original head, tok/s | INT8 trial, tok/s | INT4 shortlist, tok/s | INT4 TTFT |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 117.6 | 132.3 | 140.5 | 52 ms |
+| 8,192 | 113.9 | 127.6 | 135.2 | 434 ms |
+| 32,768 | 101.0 | 111.6 | 117.3 | 2,111 ms |
+
+The INT8 trial rescored 32 candidates. Only the faster INT4 variant is included. It matched 192 of 192 reference IDs across the three synthetic lengths and reproduced the original decoded answers on eight short prompts. These checks measure agreement, not general accuracy.
