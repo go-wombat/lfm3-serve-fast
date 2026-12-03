@@ -62,3 +62,11 @@ With capacity fixed at 131,072, alternating warm graph replays on the same GPU g
 For a 32,928-token synthetic prompt with only the last token changed, reusing 32,768 tokens reduced time to first token from 1,854 to 21 ms in one local comparison. Fresh prompt time was about 1.86 s. These measurements exclude HTTP.
 
 The shorter attention graph can change greedy output through floating-point rounding. One synthetic 8K sequence diverged at token six. Disabling the shorter graph reproduced the original tokens even with prefix reuse enabled. No quality improvement is implied.
+
+## Short prompt latency on RTX PRO 2000 Blackwell
+
+The QAD FP8 scheduler captures prefill graphs for fresh prompts of 2–128 tokens when both the chunk and context allow at least 128 tokens. It isolates left padding in a separate attention sequence, then copies the real KV entries and convolution history into the active runner. Longer prompts use the existing path. Decode is unchanged.
+
+For eight English prompts of 16–26 tokens, median time to the first token fell from 12.05 to 7.60 ms (37% lower). Each prompt used three warm measurements per path, alternating order, from scheduler submission through the first returned token. This excludes tokenization and HTTP. No prefix was reused. Other startup work on the GPU could affect these short timings.
+
+All eight first tokens matched. Seven continuations matched through 64 greedy tokens. One first diverged at token 23. Changing padded matrix shapes can change greedy output. Seven synthetic inputs at graph boundaries from 32 through 128 tokens matched through 64 tokens. This is a small comparison, not a quality benchmark.

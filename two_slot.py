@@ -9,6 +9,7 @@ import triton.language as tl
 from torch.nn import functional as F
 
 from fast import Runner, _conv_step, _decode_qkv, rms
+from short_prefill import ShortPrefill
 from suffix import _project
 
 
@@ -167,6 +168,9 @@ class TwoSlot:
         for r in self.runners:
             r.capture(self.short_limit)
         with torch.inference_mode():
+            self.short_prefill = None
+            if capacity >= 128 and chunk >= 128 and model.model.layers[0].feed_forward.w1.fp8:
+                self.short_prefill = ShortPrefill(self.runners[0])
             self.graph = capture(self.runners)
             if self.short_limit:
                 original = [r.kv for r in self.runners]
@@ -261,6 +265,16 @@ class TwoSlot:
             r = self.runners[i]
             self.next_prompt = 1 - i
             start = j.offset
+            length = j.prompt.shape[1]
+            if (
+                start == 0
+                and self.short_prefill is not None
+                and 2 <= length <= self.short_prefill.sizes[-1]
+            ):
+                self.short_prefill.run(r, j.prompt)
+                j.offset = j.position = length
+                collect(i)
+                break
             end = min(start + self.chunk, j.prompt.shape[1])
             final = end == j.prompt.shape[1]
             positions = torch.arange(start, end, device=j.prompt.device)[None]
