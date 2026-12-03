@@ -22,6 +22,51 @@ Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and 
 
 During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
 
+### Packed Q4 decode projections
+
+The loader places the attention query, key, value and gate weights next to each other. It does the same for the two input projections of each MLP. The individual layers keep views into the same storage. Decode can now issue one Q4 kernel per group.
+
+With capacity 33,024, FP8 prefill and INT2 ranking, median decode rates over four warm alternating runs changed from 217.7 to 223.5 tokens/s at 1K, 207.8 to 213.0 at 8K, and 168.9 to 172.4 at 32K. All 64 IDs matched at each length. These timings compare the previous separate launches and the grouped path within one process.
+
+### Optional suffix proposals
+
+For repetitive output, try `qad --draft-tokens 4 --prompt '...'`. The default is ordinary greedy decoding. This option requires QAD, a shortlist and the full decode graph. The example shell helper above already enables the shortlist. Use either suffix proposals or the optional short graph in a given runner.
+
+Inspired by [SuffixDecoding](https://arxiv.org/abs/2411.04975), the runner looks for a previous occurrence of the latest 5 to 12 tokens in the same request. It can propose 1, 2 or 4 following tokens. One verification graph shares Q4 weight reads across those positions. The model checks every prediction. On disagreement, the runner keeps the matching prefix and the model's first correction, restores convolution state, and puts back overwritten sliding attention entries. The full attention cache ignores the rejected tail.
+
+For Python, construct the verifier once after capture and before the first request.
+
+```python
+from suffix import SuffixVerifier
+
+runner.capture()
+verifier = SuffixVerifier(runner, draft_tokens=4)
+ids, ttft, decode = runner.generate(prompt, 64, 1024, stop_ids, verifier=verifier)
+```
+
+For structured extraction, an optional example supplies additional candidate tokens. Supply a synthetic output in the expected format. The example stays outside the model prompt and consumes no KV slots. The verifier still computes the model prediction at each position. An example cannot enforce valid JSON. With an example, the minimum suffix length defaults to three tokens. In Python pass `example_ids=tokenizer.encode(example, add_special_tokens=False)` to `SuffixVerifier`.
+
+```sh
+qad --draft-tokens 2 --draft-example '{"city":"Example"}' \
+  --prompt 'Return the capital of France as JSON with key city.'
+```
+
+A draft costs more than a single decode step. Copying a passage or repeating an output can pay for verification. Generating new prose or reformatting fields can be slower. The engine never collects previous answers for drafting. A caller-supplied example remains attached to its verifier.
+
+On the RTX PRO 2000, two draft tokens gave the following totals for 24 requests per group. Each request generated up to 64 tokens. Timings include prefill, proposal lookup, verification and any rollback. Tokenization, graph capture and HTTP are excluded. The comparison alternated the order for each request, with prefix reuse off.
+
+| Workload | Greedy | Two draft tokens, no example |
+| --- | ---: | ---: |
+| Mixed text | 4.32 s | 4.11 s |
+| Copy an invoice line | 7.94 s | 6.37 s |
+| Extract four fields as JSON | 6.78 s | 6.94 s |
+
+The copy workload includes repeated output from the model, making it particularly favorable for lookup. Across draft lengths 1, 2 and 4, all 216 comparisons on these 72 prompts matched the greedy token IDs. Forced rejection tests covered every rollback position across a sliding ring boundary and a stop token inside a block. These are finite checks on the pinned stack.
+
+With two draft tokens and a fixed synthetic example, format mattered. On the same 24 invoice prompts repeated three times, a generic example reduced total time from 20.14 to 19.99 seconds. An example matching the invoice number and date formats reduced it from 20.30 to 17.49 seconds (13.9%). In both comparisons all 72 outputs matched greedy generation, and all four parsed fields matched the synthetic records. Prefix reuse was disabled.
+
+The repeated English passage in the CLI benchmark is unusually predictable. A single timed run after warmup at 1K, 8K and 32K gave 366.9, 345.8 and 246.9 tokens/s with four draft tokens, compared with 224.2, 214.1 and 173.3 for ordinary decode. All 64 IDs per length matched the expanded-weight reference. Use representative prompts when deciding whether to enable this option.
+
 ### Short requests in a long context window
 
 With a large allocation, try `runner.capture(short_limit=16384)` or `--short-graph 16384`. This captures two decode graphs over the same KV storage. The shorter view gives FlashAttention a tighter bound for scheduling. The runner selects it only when the entire requested generation fits. Longer requests retain the full context. The default captures one graph.

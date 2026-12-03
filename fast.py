@@ -1,5 +1,6 @@
 """Single-sequence LFM3 runtime with fixed KV storage and CUDA graph replay."""
 
+from array import array
 from importlib import import_module
 from time import perf_counter
 
@@ -264,7 +265,9 @@ class Runner:
     def attention(self, index, layer, x, rotary, start, sliding):
         length = x.shape[1]
         shape = (1, length, -1, layer.head_dim)
-        if self.qad and length > 1 and layer.q_proj.fp8:
+        if self.qad and start is None and layer.q_proj.decode:
+            q, k, v, gate = layer.packed_group(x)
+        elif self.qad and length > 1 and layer.q_proj.fp8:
             from qad import project_many
 
             q, k, v, gate = project_many(
@@ -420,7 +423,10 @@ class Runner:
             x = rms(layer.post_operator_norm, y, x, fused)
             mlp = layer.feed_forward
             norm = rms(layer.ffn_norm, x, fused=fused)
-            if self.qad and norm.shape[1] > 1 and mlp.w1.fp8:
+            if self.qad and start is None and mlp.w1.decode:
+                gate, up = mlp.packed_group(norm)
+                y = mlp.w2(F.silu(gate) * up)
+            elif self.qad and norm.shape[1] > 1 and mlp.w1.fp8:
                 from qad import project_mlp
 
                 y = project_mlp(norm, mlp)
@@ -534,7 +540,9 @@ class Runner:
         self.position.fill_(prompt.shape[1])
 
     @torch.inference_mode()
-    def generate(self, prompt, output_tokens, chunk_size, stop_ids=()):
+    def generate(
+        self, prompt, output_tokens, chunk_size, stop_ids=(), *, verifier=None
+    ):
         if (
             prompt.shape[0] != 1
             or not prompt.shape[1]
@@ -543,6 +551,10 @@ class Runner:
             raise ValueError("Expected one nonempty sequence and positive lengths")
         if prompt.shape[1] + output_tokens - 1 > self.capacity:
             raise ValueError("Sequence exceeds the allocated KV cache")
+        if verifier is not None and (
+            verifier.runner is not self or self.short_graph is not None
+        ):
+            raise ValueError("Use the verifier with its original full-graph runner")
         start = perf_counter()
         self.prefill(prompt, chunk_size)
         first = self.token.item()
@@ -554,14 +566,24 @@ class Runner:
             else self.graph
         )
         ids = [first]
-        for _ in range(output_tokens - 1):
-            if ids[-1] in stop_ids:
-                break
+        history = None
+        if verifier is not None:
+            history = bytearray(array("I", prompt[0].tolist() + ids))
+        while len(ids) < output_tokens and ids[-1] not in stop_ids:
+            if verifier is not None and len(ids) + verifier.width <= output_tokens:
+                draft = verifier.propose(history)
+                if len(draft) == verifier.width - 1:
+                    accepted = verifier.step(ids[-1], draft, stop_ids)
+                    ids.extend(accepted)
+                    history.extend(array("I", accepted).tobytes())
+                    continue
             if graph is None:
                 self.step()
             else:
                 graph.replay()
             ids.append(self.token.item())
+            if history is not None:
+                history.extend(array("I", [ids[-1]]).tobytes())
         return ids, first_time - start, perf_counter() - first_time
 
 

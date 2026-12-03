@@ -23,18 +23,20 @@ _NAMES = {
 
 
 @triton.jit
-def _mv(X, W, S, Out, K: tl.constexpr, BLOCK: tl.constexpr):
+def _mv(X, W, S, Out, K: tl.constexpr, BLOCK: tl.constexpr, COUNT: tl.constexpr = 1):
     row = tl.program_id(0)
     j = tl.arange(0, BLOCK)
     valid = j < K // 2
     col = (j // 16) * 32 + j % 16
     w = tl.load(W + row * (K // 2) + j, valid, 0).to(tl.int32)
     scale = tl.load(S + row * (K // 32) + j // 16, valid, 0).to(tl.float32)
-    a = tl.load(X + col, valid, 0).to(tl.float32)
-    b = tl.load(X + col + 16, valid, 0).to(tl.float32)
     lo = (((w & 15) - 8) * scale).to(tl.bfloat16).to(tl.float32)
     hi = (((w >> 4) - 8) * scale).to(tl.bfloat16).to(tl.float32)
-    tl.store(Out + row, tl.sum(a * lo + b * hi, axis=0))
+    # Reuse one unpacked row across the proposed tokens.
+    for i in tl.static_range(COUNT):
+        a = tl.load(X + i * K + col, valid, 0).to(tl.float32)
+        b = tl.load(X + i * K + col + 16, valid, 0).to(tl.float32)
+        tl.store(Out + i * tl.num_programs(0) + row, tl.sum(a * lo + b * hi, axis=0))
 
 
 @triton.jit
@@ -93,6 +95,39 @@ def _project(flat, shape, peaks, *layers):
         ).view(*shape[:-1], layer.shape[0])
         for layer in layers
     )
+
+
+class PackedGroup:
+    """One Q4 launch for sibling projections. Individual layers alias the same storage."""
+
+    def __init__(self, *layers):
+        self.sizes = [layer.shape[0] for layer in layers]
+        self.packed = torch.cat([layer.packed for layer in layers])
+        self.scales = torch.cat([layer.scales for layer in layers])
+        for layer, weights, scales in zip(
+            layers,
+            self.packed.split(self.sizes),
+            self.scales.split(self.sizes),
+            strict=True,
+        ):
+            layer.packed = weights
+            layer.scales = scales
+
+    def __call__(self, x):
+        count, width = x.shape[1:]
+        rows = sum(self.sizes)
+        out = x.new_empty((1, count, rows))
+        _mv[(rows,)](
+            x.contiguous(),
+            self.packed,
+            self.scales,
+            out,
+            width,
+            triton.next_power_of_2(width // 2),
+            count,
+            num_warps=1 if width <= 2048 else 4,
+        )
+        return out.split(self.sizes, dim=-1)
 
 
 class Q4Linear(nn.Module):
@@ -189,3 +224,11 @@ def load(model, path):
     if expected:
         raise ValueError(f"Missing GGUF tensors: {list(expected)}")
     model.lm_head.weight = model.model.embed_tokens.weight
+    for layer in model.model.layers:
+        mlp = layer.feed_forward
+        mlp.packed_group = PackedGroup(mlp.w1, mlp.w3)
+        if layer.is_attention_layer:
+            attn = layer.self_attn
+            attn.packed_group = PackedGroup(
+                attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj
+            )

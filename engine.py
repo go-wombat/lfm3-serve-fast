@@ -196,7 +196,25 @@ def main():
         "--gguf", type=Path, help="LiquidAI LFM3-1.7B QAD-Q4_0 GGUF weights"
     )
     parser.add_argument("--fp8-prefill", action="store_true")
+    parser.add_argument(
+        "--draft-tokens",
+        type=int,
+        choices=(1, 2, 4),
+        help="Try this many tokens from a previous matching suffix on repetitive text",
+    )
+    parser.add_argument(
+        "--draft-example", help="Optional sample output used only for proposing tokens"
+    )
     args = parser.parse_args()
+    if args.draft_example and not args.draft_tokens:
+        parser.error("--draft-example requires --draft-tokens")
+    if args.draft_tokens and (
+        not args.gguf
+        or not args.shortlist
+        or args.backend != "graph"
+        or args.short_graph
+    ):
+        parser.error("--draft-tokens requires QAD, --shortlist and the full graph only")
     if args.fp8_prefill and (not args.gguf or args.backend == "reference"):
         parser.error("--fp8-prefill requires --gguf and the graph or eager backend")
     if min(*args.lengths, args.output_tokens, args.repeats, args.prefill_chunk) < 1:
@@ -250,6 +268,18 @@ def main():
         if args.backend == "graph":
             runner.capture(short_limit=min(args.short_graph, capacity))
         run = runner.generate
+        if args.draft_tokens:
+            from suffix import SuffixVerifier
+
+            example = (
+                tokenizer.encode(args.draft_example, add_special_tokens=False)
+                if args.draft_example
+                else ()
+            )
+            run = partial(
+                run,
+                verifier=SuffixVerifier(runner, args.draft_tokens, example_ids=example),
+            )
     failures = []
 
     def verify(prompt, ids, count, stops=()):
