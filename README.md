@@ -22,6 +22,24 @@ Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and 
 
 During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
 
+### Short requests in a long context window
+
+With a large allocation, try `runner.capture(short_limit=16384)` or `--short-graph 16384`. This captures two decode graphs over the same KV storage. The shorter view gives FlashAttention a tighter bound for scheduling. The runner selects it only when the entire requested generation fits. Longer requests retain the full context. The default captures one graph.
+
+On an RTX PRO 2000 with capacity 131,072, the additional graph used about 44 MiB in one run. Median decode rates across four warm alternating runs with 64 generated tokens, QAD, FP8 prefill and INT2 ranking were as follows.
+
+| Input tokens | Full graph, tok/s | Automatic selection, tok/s |
+| ---: | ---: | ---: |
+| 1,024 | 224.2 | 224.3 |
+| 6,144 | 199.6 | 217.7 |
+| 8,192 | 192.5 | 213.4 |
+| 14,336 | 188.1 | 201.6 |
+| 16,321 | 187.5 | 198.1 |
+| 16,322 | 187.5 | 187.4 |
+| 32,768 | 172.2 | 172.1 |
+
+The first generated token comes from prefill, so 16,321 input tokens plus 63 decode steps fit exactly. All seven comparisons and 24 text prompts matched at this setting. Attention reduction order can change with the bound. A separate sweep found differences at other limits, including 12,288 on a 6,144-token input. Keep the feature off when reproducing the full graph is essential.
+
 ### Reading a fresh prompt
 
 The QAD prefill convolution now handles 16 positions per tile, keeping the seven filter weights and recent inputs in registers. Aligned sliding attention reads the ring in order. On intermediate chunks the final convolution layer only saves the history needed by the next chunk. Its input projection still sees the entire chunk so the FP8 scale stays the same.

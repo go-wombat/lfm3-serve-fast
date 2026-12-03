@@ -224,6 +224,8 @@ class Runner:
                     device="cuda",
                 )
         self.graph = None
+        self.short_graph = None
+        self.short_limit = 0
 
     def convolution(self, index, layer, x, decoding):
         state = self.history[index]
@@ -438,8 +440,31 @@ class Runner:
         self.position.add_(1)
 
     @torch.inference_mode()
-    def capture(self):
+    def capture(self, short_limit=0):
+        """Optionally capture a second decode graph over a shorter view of the same KV buffers."""
+        if short_limit < 0 or short_limit > self.capacity:
+            raise ValueError("Short graph limit must fit the allocated context")
         self.clear_prefix()
+        self.short_graph = None
+        self.short_limit = 0
+        self.graph = self._capture_step()
+        if short_limit and short_limit < self.capacity:
+            full = self.kv
+            try:
+                # Keep the sliding ring intact. Only full attention changes its
+                # scheduling bound. Both graphs write into the same allocation.
+                self.kv = {
+                    i: kv
+                    if self.model.model.layers[i].layer_type == "sliding_attention"
+                    else kv[:, :short_limit]
+                    for i, kv in full.items()
+                }
+                self.short_graph = self._capture_step()
+                self.short_limit = short_limit
+            finally:
+                self.kv = full
+
+    def _capture_step(self):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -447,10 +472,11 @@ class Runner:
                 self.position.zero_()
                 self.step()
             self.position.zero_()
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=stream):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
                 self.step()
         torch.cuda.current_stream().wait_stream(stream)
+        return graph
 
     def clear_prefix(self):
         self._prefix = None
@@ -521,14 +547,20 @@ class Runner:
         self.prefill(prompt, chunk_size)
         first = self.token.item()
         first_time = perf_counter()
+        # Choose once using the largest position this request can write.
+        graph = (
+            self.short_graph
+            if prompt.shape[1] + output_tokens - 1 <= self.short_limit
+            else self.graph
+        )
         ids = [first]
         for _ in range(output_tokens - 1):
             if ids[-1] in stop_ids:
                 break
-            if self.graph is None:
+            if graph is None:
                 self.step()
             else:
-                self.graph.replay()
+                graph.replay()
             ids.append(self.token.item())
         return ids, first_time - start, perf_counter() - first_time
 

@@ -174,6 +174,12 @@ def main():
     parser.add_argument(
         "--backend", choices=["graph", "eager", "reference"], default="graph"
     )
+    parser.add_argument(
+        "--short-graph",
+        type=int,
+        default=0,
+        help="Optional second decode graph for requests fitting this token limit. Attention rounding may change.",
+    )
     parser.add_argument("--verify", action="store_true")
     parser.add_argument(
         "--prompt", help="Generate a chat answer instead of benchmarking"
@@ -242,7 +248,7 @@ def main():
                         layer.prepare_fp8(keep_reference=args.verify)
         runner = Runner(model, capacity, shortlist=args.shortlist)
         if args.backend == "graph":
-            runner.capture()
+            runner.capture(short_limit=min(args.short_graph, capacity))
         run = runner.generate
     failures = []
 
