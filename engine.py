@@ -88,7 +88,7 @@ class ChunkedShortConv(nn.Module):
         return layer.out_proj((c * convolved).transpose(-1, -2).contiguous())
 
 
-def load_model(path):
+def load_model(path, gguf_path=None):
     # Import the two Python files shipped with the local checkpoint.
     package_name = "lfm3_checkpoint"
     package = ModuleType(package_name)
@@ -100,27 +100,34 @@ def load_model(path):
     with torch.device("meta"):
         model = definition.Lfm3ForCausalLM(config)
     model.model.rotary_emb = definition.Lfm3RotaryEmbedding(config, device="cuda")
-    with safe_open(
-        str(path / "model.safetensors"), framework="pt", device="cuda:0"
-    ) as checkpoint:
-        names = checkpoint.keys()
-        packed_layers = {
-            key.removesuffix(".input_scale")
-            for key in names
-            if key.endswith(".input_scale")
-        }
-        for name in sorted(packed_layers):
-            parent, _, child = name.rpartition(".")
-            setattr(model.get_submodule(parent), child, Nvfp4Linear(checkpoint, name))
-        params = {
-            key: checkpoint.get_tensor(key)
-            for key in names
-            if key.rpartition(".")[0] not in packed_layers
-        }
-        # The checkpoint stores the embedding once and ties it to the output head.
-        params["lm_head.weight"] = params["model.embed_tokens.weight"]
-        model.load_state_dict(params, assign=True)
-        model.tie_weights()
+    if gguf_path is not None:
+        import qad
+
+        qad.load(model, gguf_path)
+    else:
+        with safe_open(
+            str(path / "model.safetensors"), framework="pt", device="cuda:0"
+        ) as checkpoint:
+            names = checkpoint.keys()
+            packed_layers = {
+                key.removesuffix(".input_scale")
+                for key in names
+                if key.endswith(".input_scale")
+            }
+            for name in sorted(packed_layers):
+                parent, _, child = name.rpartition(".")
+                setattr(
+                    model.get_submodule(parent), child, Nvfp4Linear(checkpoint, name)
+                )
+            params = {
+                key: checkpoint.get_tensor(key)
+                for key in names
+                if key.rpartition(".")[0] not in packed_layers
+            }
+            # The checkpoint stores the embedding once and ties it to the output head.
+            params["lm_head.weight"] = params["model.embed_tokens.weight"]
+            model.load_state_dict(params, assign=True)
+            model.tie_weights()
     for layer in model.model.layers:
         if isinstance(getattr(layer, "conv", None), definition.Lfm3ShortConv):
             layer.conv = ChunkedShortConv(layer.conv)
@@ -176,7 +183,13 @@ def main():
         action="store_true",
         help="Approximate vocabulary search with INT4 ranking and BF16 rescoring",
     )
+    parser.add_argument(
+        "--gguf", type=Path, help="LiquidAI LFM3-1.7B QAD-Q4_0 GGUF weights"
+    )
+    parser.add_argument("--fp8-prefill", action="store_true")
     args = parser.parse_args()
+    if args.fp8_prefill and (not args.gguf or args.backend == "reference"):
+        parser.error("--fp8-prefill requires --gguf and the graph or eager backend")
     if min(*args.lengths, args.output_tokens, args.repeats, args.prefill_chunk) < 1:
         parser.error(
             "lengths, output-tokens, repeats, and prefill-chunk must be positive"
@@ -204,16 +217,26 @@ def main():
         "eos_token_id"
     ]
     stop_ids = set(eos if isinstance(eos, list) else [eos])
-    model = load_model(args.checkpoint.resolve())
+    model = load_model(args.checkpoint.resolve(), args.gguf)
     capacity = prompt.shape[1] + args.output_tokens
     if args.prompt is None:
         capacity = max(capacity + 16, max(args.lengths) + args.output_tokens)
     if capacity > model.config.max_position_embeddings:
         parser.error("Input and output exceed the checkpoint context length")
     run = partial(generate, model)
+    packed = []
     if args.backend != "reference":
         from fast import Runner
 
+        if args.gguf:
+            from qad import Q4Linear
+
+            for layer in model.modules():
+                if isinstance(layer, Q4Linear):
+                    packed.append(layer)
+                    layer.decode = True
+                    if args.fp8_prefill:
+                        layer.prepare_fp8(keep_reference=args.verify)
         runner = Runner(model, capacity, shortlist=args.shortlist)
         if args.backend == "graph":
             runner.capture()
@@ -223,7 +246,13 @@ def main():
     def verify(prompt, ids, count, stops=()):
         if not args.verify:
             return
-        reference, _, _ = generate(model, prompt, count, args.prefill_chunk, stops)
+        for layer in packed:
+            layer.decode = False
+        try:
+            reference, _, _ = generate(model, prompt, count, args.prefill_chunk, stops)
+        finally:
+            for layer in packed:
+                layer.decode = True
         prefix = next(
             (i for i, pair in enumerate(zip(ids, reference)) if pair[0] != pair[1]),
             min(len(ids), len(reference)),

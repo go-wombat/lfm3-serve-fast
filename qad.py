@@ -1,0 +1,166 @@
+"""LiquidAI LFM3 QAD GGUF loader and single-token Q4_0 projection."""
+
+import gguf
+import torch
+import triton
+import triton.language as tl
+from torch import nn
+
+_NAMES = {
+    "attn_norm": "operator_norm",
+    "post_attention_norm": "post_operator_norm",
+    "ffn_norm": "ffn_norm",
+    "post_ffw_norm": "post_ffn_norm",
+    "ffn_gate": "feed_forward.w1",
+    "ffn_up": "feed_forward.w3",
+    "ffn_down": "feed_forward.w2",
+    "attn_output": "self_attn.o_proj",
+    "attn_gate": "self_attn.gate_proj",
+    **{"attn_" + s: "self_attn." + s + "_proj" for s in ("q", "k", "v")},
+    **{"attn_" + s + "_norm": "self_attn." + s + "_norm" for s in ("q", "k")},
+    **{"shortconv." + s: "conv." + s for s in ("conv", "in_proj", "out_proj")},
+}
+
+
+@triton.jit
+def _mv(X, W, S, Out, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    j = tl.arange(0, BLOCK)
+    valid = j < K // 2
+    col = (j // 16) * 32 + j % 16
+    w = tl.load(W + row * (K // 2) + j, valid, 0).to(tl.int32)
+    scale = tl.load(S + row * (K // 32) + j // 16, valid, 0).to(tl.float32)
+    a = tl.load(X + col, valid, 0).to(tl.float32)
+    b = tl.load(X + col + 16, valid, 0).to(tl.float32)
+    lo = (((w & 15) - 8) * scale).to(tl.bfloat16).to(tl.float32)
+    hi = (((w >> 4) - 8) * scale).to(tl.bfloat16).to(tl.float32)
+    tl.store(Out + row, tl.sum(a * lo + b * hi, axis=0))
+
+
+@triton.jit
+def _peak(X, Out, N: tl.constexpr):
+    i = tl.program_id(0) * 4096 + tl.arange(0, 4096)
+    x = tl.load(X + i, i < N, 0).to(tl.float32)
+    tl.store(Out + tl.program_id(0), tl.max(tl.abs(x), axis=0))
+
+
+@triton.jit
+def _cast_fp8(X, Peak, Out, N: tl.constexpr):
+    i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    x = tl.load(X + i, i < N, 0).to(tl.float32)
+    scale = tl.load(Peak)
+    tl.store(Out + i, tl.maximum(-448.0, tl.minimum(448.0, x / scale)), i < N)
+
+
+def project_many(x, *layers):
+    """Quantize a common activation once across sibling projections."""
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    peaks = torch.empty(
+        triton.cdiv(flat.numel(), 4096), device=x.device, dtype=torch.float32
+    )
+    _peak[(peaks.numel(),)](flat, peaks, flat.numel())
+    scale = peaks.amax().clamp_min_(1e-12).reshape(1) / 448
+    packed = torch.empty_like(flat, dtype=torch.float8_e4m3fn)
+    _cast_fp8[(triton.cdiv(flat.numel(), 1024),)](flat, scale, packed, flat.numel())
+    return tuple(
+        torch._scaled_mm(
+            packed, layer.fp8_weight, scale, layer.weight_scale, out_dtype=x.dtype
+        ).view(*x.shape[:-1], layer.shape[0])
+        for layer in layers
+    )
+
+
+class Q4Linear(nn.Module):
+    def __init__(self, weight, packed, scales):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("packed", packed)
+        self.register_buffer("scales", scales)
+        self.shape = weight.shape
+        self.decode = False
+        self.fp8 = False
+
+    def prepare_fp8(self, keep_reference=True):
+        limit = self.weight.abs().amax().float().clamp_min_(1e-12) / 448
+        self.register_buffer("weight_scale", limit.reshape(1))
+        self.register_buffer(
+            "fp8_weight",
+            (self.weight.float() / limit).clamp_(-448, 448).to(torch.float8_e4m3fn).T,
+        )
+        self.fp8 = True
+        if not keep_reference:
+            self.weight = None
+
+    def forward(self, x):
+        n, k = self.shape
+        if self.decode and x.numel() == k:
+            out = x.new_empty((*x.shape[:-1], n))
+            _mv[(n,)](
+                x.contiguous(),
+                self.packed,
+                self.scales,
+                out,
+                k,
+                triton.next_power_of_2(k // 2),
+                num_warps=1 if k <= 2048 else 4,
+            )
+            return out
+        if self.fp8 and self.decode and x.numel() > k:
+            return project_many(x, self)[0]
+        return torch.nn.functional.linear(x, self.weight)
+
+
+def load(model, path):
+    model.qad = True
+    reader = gguf.GGUFReader(path)
+    expected = dict(model.named_parameters())
+    for t in reader.tensors:
+        if t.name == "rope_freqs.weight":
+            # Rotary frequencies come from the matching LiquidAI configuration.
+            continue
+        if t.name == "output_norm.weight":
+            name = "model.embedding_norm"
+        elif t.name == "token_embd.weight":
+            name = "model.embed_tokens"
+        else:
+            _, index, part = t.name.removesuffix(".weight").split(".", 2)
+            name = f"model.layers.{index}.{_NAMES[part]}"
+        shape = expected.pop(name + ".weight").shape
+        module = model.get_submodule(name)
+        required = (
+            "Q6_K"
+            if name == "model.embed_tokens"
+            else "Q4_0"
+            if isinstance(module, nn.Linear)
+            else "F32"
+        )
+        if t.tensor_type.name != required:
+            raise ValueError(
+                f"Expected LiquidAI QAD-Q4_0, got {t.tensor_type.name} for {t.name}"
+            )
+        if t.tensor_type == gguf.GGMLQuantizationType.Q4_0:
+            n, k = shape
+            raw = torch.from_numpy(t.data.copy()).cuda().reshape(n, k // 32, 18)
+            scales = raw[:, :, :2].contiguous().view(torch.float16).reshape(n, -1)
+            packed = raw[:, :, 2:].contiguous()
+            values = torch.cat((packed & 15, packed >> 4), dim=-1).float() - 8
+            dense = (values * scales[:, :, None]).reshape(n, k).bfloat16()
+            parent, _, child = name.rpartition(".")
+            setattr(model.get_submodule(parent), child, Q4Linear(dense, packed, scales))
+        else:
+            if name == "model.embed_tokens":
+                weight = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+                for i in range(0, shape[0], 4096):
+                    block = gguf.quants.dequantize(t.data[i : i + 4096], t.tensor_type)
+                    weight[i : i + 4096].copy_(torch.from_numpy(block))
+            else:
+                weight = (
+                    torch.from_numpy(t.data.copy())
+                    .reshape(shape)
+                    .to("cuda", torch.bfloat16)
+                )
+            module.weight = nn.Parameter(weight, requires_grad=False)
+    expected.pop("lm_head.weight", None)
+    if expected:
+        raise ValueError(f"Missing GGUF tensors: {list(expected)}")
+    model.lm_head.weight = model.model.embed_tokens.weight

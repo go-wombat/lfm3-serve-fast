@@ -23,7 +23,10 @@ def _rms(
     cols = tl.arange(0, WIDTH)
     offsets = tl.program_id(0) * WIDTH + cols
     x = tl.load(X + offsets).to(tl.float32)
-    inv = tl.rsqrt(tl.load(MeanSquare + tl.program_id(0)) + EPS)
+    if MeanSquare is None:
+        inv = tl.rsqrt(tl.sum(x * x, axis=0) / WIDTH + EPS)
+    else:
+        inv = tl.rsqrt(tl.load(MeanSquare + tl.program_id(0)) + EPS)
     # The checkpoint rounds before multiplying by the learned weight.
     y = (x * inv).to(tl.bfloat16) * tl.load(Weight + cols)
     if ADD:
@@ -31,7 +34,7 @@ def _rms(
     tl.store(Out + offsets, y)
 
 
-def rms(layer, x, residual=None):
+def rms(layer, x, residual=None, fused=False):
     width = x.shape[-1]
     if (
         width & (width - 1)
@@ -41,7 +44,7 @@ def rms(layer, x, residual=None):
         y = layer(x)
         return y if residual is None else residual + y
     # Keep the checkpoint reduction order. A Triton tree reduction changed greedy output.
-    mean_square = x.float().square().mean(-1)
+    mean_square = None if fused else x.float().square().mean(-1)
     out = torch.empty_like(x)
     _rms[(x.numel() // width,)](
         x,
@@ -57,10 +60,27 @@ def rms(layer, x, residual=None):
     return out
 
 
+@triton.jit
+def _conv_step(B, C, V, State, W, Out, L: tl.constexpr):
+    # Each lane owns a channel and its complete history.
+    ch = tl.program_id(0) * 64 + tl.arange(0, 64)
+    base = ch * L
+    acc = tl.full((64,), 0.0, tl.float32)
+    for j in tl.static_range(L):
+        if j == L - 1:
+            value = (tl.load(B + ch) * tl.load(V + ch)).to(tl.bfloat16)
+        else:
+            value = tl.load(State + base + j + 1)
+        tl.store(State + base + j, value)
+        acc += (value * tl.load(W + base + j)).to(tl.bfloat16).to(tl.float32)
+    tl.store(Out + ch, tl.load(C + ch) * acc.to(tl.bfloat16))
+
+
 class Runner:
     def __init__(self, model, capacity, shortlist=False):
         self.shortlist = Shortlist(model.lm_head.weight) if shortlist else None
         self.model = model
+        self.qad = getattr(model, "qad", False)
         self.capacity = capacity
         config = model.config
         self.window = config.sliding_window
@@ -92,6 +112,12 @@ class Runner:
     def convolution(self, index, layer, x, decoding):
         state = self.history[index]
         b, c, v = layer.in_proj(x).transpose(1, 2).chunk(3, dim=1)
+        if self.qad and decoding and not layer.bias:
+            out = torch.empty_like(x)
+            _conv_step[(x.shape[-1] // 64,)](
+                b, c, v, state, layer.conv.weight, out, layer.L_cache, num_warps=2
+            )
+            return layer.out_proj(out)
         inputs = torch.cat((state[..., 1:], b * v), dim=-1)
         state.copy_(inputs[..., -layer.L_cache :])
         if decoding:
@@ -105,10 +131,23 @@ class Runner:
     def attention(self, index, layer, x, rotary, start, sliding):
         length = x.shape[1]
         shape = (1, length, -1, layer.head_dim)
-        q = rms(layer.q_norm, layer.q_proj(x).view(shape))
-        k = rms(layer.k_norm, layer.k_proj(x).view(shape))
+        if self.qad and length > 1 and layer.q_proj.fp8:
+            from qad import project_many
+
+            q, k, v, gate = project_many(
+                x, layer.q_proj, layer.k_proj, layer.v_proj, layer.gate_proj
+            )
+        else:
+            q, k, v, gate = (
+                layer.q_proj(x),
+                layer.k_proj(x),
+                layer.v_proj(x),
+                layer.gate_proj(x),
+            )
+        q = rms(layer.q_norm, q.view(shape))
+        k = rms(layer.k_norm, k.view(shape))
         q, k = self.rotate(q, k, *rotary, unsqueeze_dim=2)
-        v = layer.v_proj(x).view(shape)
+        v = v.view(shape)
         keys, values = self.kv[index].unbind()
         if start is None:
             slot = self.position.remainder(self.window) if sliding else self.position
@@ -160,7 +199,7 @@ class Runner:
                 window_size_left=self.window - 1 if sliding else -1,
                 window_size_right=0,
             )[0]
-        gate = layer.gate_proj(x).sigmoid().unsqueeze(-1)
+        gate = gate.sigmoid().unsqueeze(-1)
         return layer.o_proj((out.view_as(q) * gate).flatten(2))
 
     def forward(self, tokens, positions, start, *, need_logits=True):
@@ -170,8 +209,9 @@ class Runner:
             kind: body.rotary_emb(x, positions, layer_type=kind)
             for kind in body.rotary_emb.rope_type
         }
+        fused = self.qad
         for index, layer in enumerate(body.layers):
-            norm = rms(layer.operator_norm, x)
+            norm = rms(layer.operator_norm, x, fused=fused)
             if layer.is_attention_layer:
                 y = self.attention(
                     index,
@@ -183,8 +223,17 @@ class Runner:
                 )
             else:
                 y = self.convolution(index, layer.conv.layer, norm, start is None)
-            x = rms(layer.post_operator_norm, y, x)
-            x = rms(layer.post_ffn_norm, layer.feed_forward(rms(layer.ffn_norm, x)), x)
+            x = rms(layer.post_operator_norm, y, x, fused)
+            mlp = layer.feed_forward
+            norm = rms(layer.ffn_norm, x, fused=fused)
+            if self.qad and norm.shape[1] > 1 and mlp.w1.fp8:
+                from qad import project_many
+
+                gate, up = project_many(norm, mlp.w1, mlp.w3)
+                y = mlp.w2(F.silu(gate) * up)
+            else:
+                y = mlp(norm)
+            x = rms(layer.post_ffn_norm, y, x, fused)
         if not need_logits:
             return None
         hidden = body.embedding_norm(x[:, -1:])

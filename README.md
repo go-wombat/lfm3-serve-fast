@@ -1,8 +1,42 @@
 # lfm3-serve-fast
 
-Experimental single-GPU inference for [LiquidAI/LFM3-1.7B-NVFP4](https://huggingface.co/LiquidAI/LFM3-1.7B-NVFP4). Tested on an RTX PRO 2000 Blackwell with 16 GB. The runtime uses PyTorch, FlashInfer CUTLASS and the checkpoint's Python model definitions. It runs independently of SGLang.
+Single-GPU greedy inference for LiquidAI LFM3-1.7B in QAD-Q4_0 or NVFP4. Tested on an RTX PRO 2000 Blackwell with 16 GB. The runtime uses PyTorch, FlashInfer CUTLASS and the checkpoint's Python model definitions. It runs independently of SGLang.
 
-## Run
+## QAD-Q4_0
+
+Use the [official QAD GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) for all weights. The matching Python definitions, configuration and tokenizer come from the LiquidAI checkpoint. The loader executes those Python files, so use a trusted revision. No safetensors download is needed for this mode.
+
+```sh
+hf download LiquidAI/LFM3-1.7B-NVFP4 --include '*.py' '*.json' '*.jinja' --local-dir weights
+hf download LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-QAD-Q4_0.gguf --local-dir weights
+docker build -t lfm3-fast .
+qad() {
+  docker run --rm --network none --gpus all -v "$PWD/weights:/weights:ro" lfm3-fast \
+    --gguf /weights/LFM3-1.7B-QAD-Q4_0.gguf --shortlist --fp8-prefill "$@"
+}
+qad --prompt 'What is the capital of France?'
+qad --lengths 1024 8192 32768 --output-tokens 64 --repeats 3 --verify
+```
+
+Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and ties the output head to them. A Triton kernel reads Q4_0 blocks directly during single-token generation. Fused kernels handle normalization and convolution state updates. The model runs entirely in this engine.
+
+During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
+
+### QAD measurements
+
+RTX PRO 2000 Blackwell 16 GB, one sequence, identical repeated input token IDs, 64 greedy output tokens. Medians of three warm runs. The QAD command above used 1,024-token prefill chunks. The llama.cpp comparison used build b11960, full GPU offload, FlashAttention, one slot and prompt reuse disabled. Times exclude loading and network overhead. The engine measures time through the first token, while llama.cpp reports prompt processing time.
+
+| Input | QAD first token | llama.cpp QAD prompt | QAD tok/s | llama.cpp QAD tok/s | Earlier NVFP4 shortlist tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 54 ms | 91 ms | 202.8 | 190.8 | 140.5 |
+| 8,192 | 452 ms | 707 ms | 193.0 | 179.7 | 135.2 |
+| 32,768 | 2,194 ms | 3,752 ms | 158.7 | 148.0 | 117.3 |
+
+A separate capacity run with 131,008 input tokens and 64 output tokens took 14.993 s to first token and decoded at 93.5 tok/s. This was one timed run after warmup without reference verification.
+
+All 192 synthetic output IDs matched the QAD BF16 reference. Repeated text is an easy continuation task. On eight short questions, FP8 prefill matched six reference answers verbatim. The other two preserved the numeric result but changed the surrounding text. These checks do not establish general accuracy or equivalence to llama.cpp.
+
+## NVFP4
 
 Use Docker with NVIDIA GPU support and a CUDA 13 compatible driver. Download the complete checkpoint from a trusted revision. The loader executes its Python files. Weights stay outside the image.
 
@@ -19,7 +53,7 @@ run --lengths 131008 --output-tokens 64 --repeats 1
 
 The full-window run needs enough free VRAM for weights, cache and workspace. Verification also allocates a separate reference cache.
 
-## Execution
+## NVFP4 execution
 
 - `engine.py` reads the packed ModelOpt weights and rearranges block scales once. FlashInfer quantizes activations and runs NVFP4 matrix products. The reference path uses the checkpoint forward pass with the same linear layers and a chunk-aware convolution wrapper.
 - `fast.py` keeps BF16 keys and values in fixed buffers. Global attention keeps the full history. Sliding layers use a ring, and short convolutions carry state across chunks. Prefill defaults to 1,024 tokens per chunk and projects logits only at the end.
