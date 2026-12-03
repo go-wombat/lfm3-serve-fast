@@ -12,5 +12,5 @@ RUN pip install --no-cache-dir --no-deps flashinfer-jit-cache==0.7.4+cu130 --ind
 RUN apt-get update && apt-get install -y --no-install-recommends python3-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 RUN pip install --no-cache-dir gguf==0.19.0
-COPY engine.py fast.py qad.py suffix.py ./
+COPY engine.py fast.py qad.py suffix.py chat.py two_slot.py ./
 ENTRYPOINT ["python", "-u", "engine.py", "/weights"]

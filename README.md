@@ -2,6 +2,8 @@
 
 Single-GPU greedy inference for LiquidAI LFM3-1.7B in QAD-Q4_0 or NVFP4. Tested on an RTX PRO 2000 Blackwell with 16 GB. The runtime uses PyTorch, FlashInfer CUTLASS and the checkpoint's Python model definitions. It runs independently of SGLang.
 
+For two concurrent chat requests, streaming and function calls on RTX PRO 2000 Blackwell, see [the optional chat server](CHAT.md).
+
 ## QAD-Q4_0
 
 Use the [official QAD GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) for all weights. The matching Python definitions, configuration and tokenizer come from the LiquidAI checkpoint. The loader executes those Python files, so use a trusted revision. No safetensors download is needed for this mode.
