@@ -4,9 +4,41 @@ from collections import deque
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
+from torch.nn import functional as F
+
 from fast import Runner, _conv_step, _decode_qkv, rms
 from suffix import _project
-from torch.nn import functional as F
+
+
+@triton.jit
+def rank(X, W, S, O, N: tl.constexpr, R: tl.constexpr):
+    rows = tl.program_id(0) * R + tl.arange(0, R)
+    j = tl.arange(0, 512)
+    w = tl.load(W + rows[:, None] * 512 + j[None, :]).to(tl.int32)
+    a = tl.full((R, 512), 0.0, tl.float32)
+    b = tl.full((R, 512), 0.0, tl.float32)
+    for i in tl.static_range(4):
+        v = ((w >> (2 * i)) & 3).to(tl.float32) * 2.0 - 3.0
+        a += v * tl.load(X + i * 512 + j)[None, :].to(tl.float32)
+        b += v * tl.load(X + 2048 + i * 512 + j)[None, :].to(tl.float32)
+    scale = tl.load(S + rows)
+    tl.store(O + rows, tl.sum(a, 1) * scale)
+    tl.store(O + N + rows, tl.sum(b, 1) * scale)
+
+
+def finish(rs, body, x):
+    shorts = rs[0].shortlist
+    x = body.embedding_norm(x)
+    n = shorts.scale.numel()
+    scores = torch.empty((2, n), device=x.device, dtype=torch.float32)
+    rank[(n // 4,)](x, shorts.packed, shorts.scale, scores, n, 4, num_warps=4)
+    for j, r in enumerate(rs):
+        ids = scores[j].topk(128, sorted=False).indices.sort().values
+        vals = torch.mv(shorts.weight.index_select(0, ids), x[0, j])
+        r.token.copy_(ids.gather(0, vals.argmax().view(1)).view(1, 1))
+        r.position.add_(1)
 
 
 def pair(rs):
@@ -84,9 +116,7 @@ def pair(rs):
         a = l.feed_forward
         gate, up = a.packed_group(rms(l.ffn_norm, x, fused=True))
         x = rms(l.post_ffn_norm, _project(a.w2, F.silu(gate) * up), x, True)
-    for j, r in enumerate(rs):
-        r.token.copy_(r.shortlist(body.embedding_norm(x[:, j : j + 1])))
-        r.position.add_(1)
+    finish(rs, body, x)
 
 
 def capture(rs):
@@ -109,6 +139,7 @@ class Request:
     remaining: int
     stops: frozenset
     offset: int = 0
+    position: int = 0
 
 
 class TwoSlot:
@@ -126,11 +157,39 @@ class TwoSlot:
         self.queue = deque()
         self.live = [None, None]
         self.next_prompt = 0
-        self.runners = [Runner(model, capacity, 2) for _ in self.live]
+        self.short_limit = 16384 if capacity > 16384 else 0
+        self.runners = [
+            Runner(model, capacity, 2, reuse_prefix=True),
+            Runner(model, capacity, False, reuse_prefix=True),
+        ]
+        # Both streams use the same vocabulary and run on one CUDA stream.
+        self.runners[1].shortlist = self.runners[0].shortlist
         for r in self.runners:
-            r.capture()
+            r.capture(self.short_limit)
         with torch.inference_mode():
             self.graph = capture(self.runners)
+            if self.short_limit:
+                original = [r.kv for r in self.runners]
+                try:
+                    for r in self.runners:
+                        r.kv = {
+                            i: (
+                                v[:, : self.short_limit] if v.shape[1] > r.window else v
+                            )
+                            for i, v in r.kv.items()
+                        }
+                    self.short_graph = capture(self.runners)
+                finally:
+                    for r, kv in zip(self.runners, original):
+                        r.kv = kv
+
+    def _admit(self, i, job):
+        r = self.runners[i]
+        cached = r._prefix
+        job.offset = r._restore_prefix(job.prompt, self.chunk)
+        if job.offset:
+            r._prefix = cached
+        self.live[i] = job
 
     def submit(self, key, prompt, max_tokens, stops=()):
         if (
@@ -150,19 +209,38 @@ class TwoSlot:
 
     @torch.inference_mode()
     def step(self):
-        for i, r in enumerate(self.runners):
-            if self.live[i] is None and self.queue:
-                job = self.queue.popleft()
-                r._restore_prefix(job.prompt, self.chunk)
-                self.live[i] = job
+        free = [i for i, j in enumerate(self.live) if j is None]
+        while free and self.queue:
+            job = self.queue.popleft()
+
+            def match(i, job=job):
+                cached = self.runners[i]._prefix
+                if cached is None:
+                    return 0
+                ids = cached[0]
+                n = ids.shape[1]
+                return (
+                    n
+                    if n < job.prompt.shape[1] and torch.equal(ids, job.prompt[:, :n])
+                    else -1
+                )
+
+            i = max(free, key=match) if len(free) > 1 else free[0]
+            free.remove(i)
+            self._admit(i, job)
         ready = [
             i for i, j in enumerate(self.live) if j and j.offset == j.prompt.shape[1]
         ]
         emit = []
+        longest = max((self.live[i].position for i in ready), default=0)
+        short = 4096 <= longest < self.short_limit
         if len(ready) == 2:
-            self.graph.replay()
+            (self.short_graph if short else self.graph).replay()
         elif ready:
-            self.runners[ready[0]].graph.replay()
+            r = self.runners[ready[0]]
+            (r.short_graph if short else r.graph).replay()
+        for i in ready:
+            self.live[i].position += 1
 
         def collect(i):
             j = self.live[i]
@@ -190,7 +268,15 @@ class TwoSlot:
                 j.prompt[:, start:end], positions, start, need_logits=final
             )
             j.offset = end
+            boundary = ((j.prompt.shape[1] - 1) // self.chunk) * self.chunk
+            if end == boundary:
+                r._prefix = (
+                    j.prompt[:, :end].clone(),
+                    self.chunk,
+                    tuple(x.clone() for x in r._rolling_state()),
+                )
             if final:
+                j.position = end
                 r.token.copy_(token)
                 r.position.fill_(end)
                 collect(i)

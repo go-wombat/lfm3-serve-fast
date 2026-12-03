@@ -31,7 +31,7 @@ The client validates arguments and executes the function. Append the assistant m
 
 ## Scheduling and measurements
 
-One worker owns the model. Two independent slots share Q4 projection reads during decode. A free slot can accept another request while its peer continues. The worker alternates prompt chunks of at most 1,024 tokens with active decoding. Long prompts can still delay a token by one chunk. The CLI's optional suffix verifier and prefix cache are disabled here.
+One worker owns the model. Two independent slots share Q4 projection reads during decode. A free slot can accept another request while its peer continues. The worker alternates prompt chunks of at most 1,024 tokens with active decoding. Long prompts can still delay a token by one chunk. The suffix verifier is disabled here.
 
 Internal measurements on RTX PRO 2000 Blackwell compared sequential and paired QAD decoding on the same model. Context lengths below refer to the first request. The other was 127 tokens shorter. Rates sum both streams, excluding prompt time and HTTP. All six 65-token outputs matched the sequential reference.
 
@@ -42,3 +42,23 @@ Internal measurements on RTX PRO 2000 Blackwell compared sequential and paired Q
 | 32,768 | 176.4 | 232.6 |
 
 A queue of 12 short prompts took 3.023 s sequentially and 2.102 s with two slots at an 80-token limit. All 682 generated tokens matched. With an 8,192-token incoming prompt, interleaving reduced the longest measured interruption of the active stream from 374 to 56 ms in the isolated scheduling test. The incoming prompt's first token took 403 instead of 369 ms. A separate arrival test through the scheduler measured a 96 ms maximum gap. Results depend on workload and exclude network overhead. The comparisons used the QAD runner on both sides. No comparison with SGLang or a full 131,072-token load test is implied.
+
+
+## Faster paired decode and repeated prompts
+
+The two slots now rank vocabulary candidates together, reading each packed row once. When the longest active decode position is between 4,096 and 16,383, a second CUDA graph sees a shorter view of the same KV allocation. The full 131,072-token capacity remains available.
+
+Each idle slot can reuse one matching prompt prefix through the final complete 1,024-token boundary before the last chunk. This keeps prefix token IDs and model state in GPU memory between requests. When both slots are free, the scheduler prefers the longest exact match. A different document requires fresh processing.
+
+With capacity fixed at 131,072, alternating warm graph replays on the same GPU gave the following aggregate decode rates. Each replay series generated 80 tokens per slot. The previous column already includes two-slot scheduling.
+
+| Input | Slots | Previous tok/s | Updated tok/s |
+|---:|---:|---:|---:|
+| 1K | 2 | 337.2 | 352.5 |
+| 8K | 1 | 196.7 | 217.7 |
+| 8K | 2 | 277.0 | 322.9 |
+| 32K | 2 | 228.3 | 236.5 |
+
+For a 32,928-token synthetic prompt with only the last token changed, reusing 32,768 tokens reduced time to first token from 1,854 to 21 ms in one local comparison. Fresh prompt time was about 1.86 s. These measurements exclude HTTP.
+
+The shorter attention graph can change greedy output through floating-point rounding. One synthetic 8K sequence diverged at token six. Disabling the shorter graph reproduced the original tokens even with prefix reuse enabled. No quality improvement is implied.
