@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir transformers==5.19.0 safetensors==0.8.0 \
     && pip install --no-cache-dir --no-deps flashinfer-jit-cache-sm120f==0.7.4+cu130 \
         --index-url https://flashinfer.ai/whl/cu130/
 RUN pip install --no-cache-dir --no-deps flashinfer-jit-cache==0.7.4+cu130 --index-url https://flashinfer.ai/whl/cu130/
+RUN apt-get update && apt-get install -y --no-install-recommends python3-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY engine.py fast.py server.py ./
+COPY engine.py fast.py ./
 ENTRYPOINT ["python", "-u", "engine.py", "/weights"]
