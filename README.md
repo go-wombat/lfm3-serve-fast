@@ -22,6 +22,23 @@ Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and 
 
 During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
 
+### Reading a fresh prompt
+
+The QAD prefill convolution now handles 16 positions per tile, keeping the seven filter weights and recent inputs in registers. Aligned sliding attention reads the ring in order. On intermediate chunks the final convolution layer only saves the history needed by the next chunk. Its input projection still sees the entire chunk so the FP8 scale stays the same.
+
+Time to first token on an RTX PRO 2000 Blackwell, compared with commit `60def3d` in alternating order. Both runners used QAD-Q4_0, FP8 prefill, INT2 ranking, 1,024-token chunks and a 132,000-token allocation. Prefix reuse was disabled.
+
+| Input tokens | Previous | Updated | Reduction |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 48.35 ms | 44.77 ms | 7.4% |
+| 8,192 | 405.24 ms | 366.78 ms | 9.5% |
+| 32,768 | 2,018.24 ms | 1,855.44 ms | 8.1% |
+| 101,422 | 9,752.11 ms | 9,264.69 ms | 5.0% |
+
+Each input used random token IDs from 100 through 11,999 with a CUDA generator seeded by the length. Times are medians after one warmup, with five samples per runner for the first three lengths and three for the longest. All 16 generated IDs matched at each length. A separate comparison on 24 text prompts matched all 908 output IDs. These measurements cover prompt processing through the first token. The single-token decode kernel is unchanged.
+
+The Docker build also matched all 384 reference IDs with `--verify` at lengths 255, 256, 257, 1,024, 8,192 and 32,768. In 14 additional boundary and prefix-reuse cases, generated IDs, convolution state and the populated KV entries matched the previous runner exactly.
+
 ### Smaller vocabulary ranking table
 
 Use `--shortlist 2` for four-level ranking. Plain `--shortlist` still selects INT4. Both modes rescore 128 candidates with the original weights. INT2 saves 62.5 MiB and fits one scale per row by alternating level assignment and least-squares scale updates. Only the ranking table changes precision.
@@ -72,6 +89,8 @@ Hit time depends on how much remains after the saved boundary. A long document c
 
 ### Experiments left out
 
+- Fast FP8 accumulation changed median prefill by less than 0.2% at 1K and 8K. The existing accumulation mode stays in place.
+- Sharing Q4 scale loads across groups of 16 packed bytes and computing multiple output rows per program gave mixed isolated timings. Some reduction layouts also changed BF16 values.
 - Storing global keys and values in FP8 during decode increased 32K throughput from 171 to 194 tok/s, but changed seven of 24 responses. The shipped cache stays BF16.
 - A 2,048-token prefill chunk sometimes reduced prompt time by about 2% but changed FP8 scaling and output IDs. The default stays at 1,024.
 - Changing the Q4 matrix-vector warp count gave small, shape-dependent differences in isolated tests. The existing launch configuration remains in place.

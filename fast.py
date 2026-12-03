@@ -61,6 +61,35 @@ def rms(layer, x, residual=None, fused=False):
 
 
 @triton.jit
+def _conv_prompt(B, C, V, State, W, Out, N, D: tl.constexpr, L: tl.constexpr):
+    ch = tl.program_id(0) * 128 + tl.arange(0, 128)
+    start = tl.program_id(1) * 16
+    weights = ()
+    history = ()
+    for j in tl.static_range(L):
+        weights += (tl.load(W + ch * L + j).to(tl.float32),)
+    for j in tl.static_range(L - 1):
+        src = start - (L - 1) + j
+        off = src * (3 * D) + ch
+        b = tl.load(B + off, src >= 0, 0.0)
+        v = tl.load(V + off, src >= 0, 0.0)
+        prev = tl.load(State + ch * L + j + 1, src < 0, 0.0)
+        history += (tl.where(src < 0, prev, (b * v).to(tl.bfloat16)).to(tl.float32),)
+    for i in tl.static_range(16):
+        t = start + i
+        off = t * (3 * D) + ch
+        b = tl.load(B + off, t < N, 0.0)
+        v = tl.load(V + off, t < N, 0.0)
+        c = tl.load(C + off, t < N, 0.0)
+        values = history + ((b * v).to(tl.bfloat16).to(tl.float32),)
+        acc = tl.full((128,), 0.0, tl.float32)
+        for j in tl.static_range(L):
+            acc += values[j] * weights[j]
+        tl.store(Out + t * D + ch, c * acc.to(tl.bfloat16), t < N)
+        history = values[1:]
+
+
+@triton.jit
 def _conv_step(B, C, V, State, W, Out, L: tl.constexpr):
     # Each lane owns a channel and its complete history.
     ch = tl.program_id(0) * 64 + tl.arange(0, 64)
@@ -205,6 +234,21 @@ class Runner:
                 b, c, v, state, layer.conv.weight, out, layer.L_cache, num_warps=2
             )
             return layer.out_proj(out)
+        if self.qad and not decoding and not layer.bias and x.shape[1] >= layer.L_cache:
+            out = torch.empty_like(x)
+            _conv_prompt[(x.shape[-1] // 128, triton.cdiv(x.shape[1], 16))](
+                b,
+                c,
+                v,
+                state,
+                layer.conv.weight,
+                out,
+                x.shape[1],
+                x.shape[-1],
+                layer.L_cache,
+            )
+            state.copy_(b[..., -layer.L_cache :] * v[..., -layer.L_cache :])
+            return layer.out_proj(out)
         inputs = torch.cat((state[..., 1:], b * v), dim=-1)
         state.copy_(inputs[..., -layer.L_cache :])
         if decoding:
@@ -297,7 +341,16 @@ class Runner:
             )[0]
         else:
             end = start + length
-            if sliding:
+            if sliding and start % self.window == 0 and length % self.window == 0:
+                # At a ring boundary the previous window is already chronological.
+                # Copy the suffix only after taking the prefix for attention.
+                k, v = k[0], v[0]
+                if start:
+                    k = torch.cat((keys[1:], k))
+                    v = torch.cat((values[1:], v))
+                keys.copy_(k[-self.window :])
+                values.copy_(v[-self.window :])
+            elif sliding:
                 previous = torch.arange(
                     max(0, start - self.window + 1), start, device=x.device
                 )
@@ -349,7 +402,19 @@ class Runner:
                     layer.layer_type == "sliding_attention",
                 )
             else:
-                y = self.convolution(index, layer.conv.layer, norm, start is None)
+                conv = layer.conv.layer
+                if (
+                    not need_logits
+                    and index == len(body.layers) - 1
+                    and norm.shape[1] >= conv.L_cache
+                ):
+                    # Only the convolution history survives this non-final chunk.
+                    # Project the whole chunk to preserve its FP8 activation scale.
+                    tail = conv.in_proj(norm)[:, -conv.L_cache :]
+                    b, _, v = tail.chunk(3, dim=-1)
+                    self.history[index].copy_((b * v).transpose(1, 2))
+                    return None
+                y = self.convolution(index, conv, norm, start is None)
             x = rms(layer.post_operator_norm, y, x, fused)
             mlp = layer.feed_forward
             norm = rms(layer.ffn_norm, x, fused=fused)
