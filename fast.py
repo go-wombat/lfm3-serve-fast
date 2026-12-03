@@ -1,0 +1,202 @@
+"""Single-sequence LFM3 runtime with fixed KV storage and CUDA graph replay."""
+
+from importlib import import_module
+from time import perf_counter
+
+import torch
+from torch.nn import functional as F
+
+
+class Runner:
+    def __init__(self, model, capacity):
+        self.model = model
+        self.capacity = capacity
+        config = model.config
+        self.window = config.sliding_window
+        self.rotate = import_module(type(model).__module__).apply_rotary_pos_emb
+        self.position = torch.zeros(1, dtype=torch.long, device="cuda")
+        self.token = torch.zeros((1, 1), dtype=torch.long, device="cuda")
+        self.cu_query = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        self.history = {}
+        self.kv = {}
+        for index, layer in enumerate(model.model.layers):
+            if layer.is_attention_layer:
+                size = (
+                    self.window if layer.layer_type == "sliding_attention" else capacity
+                )
+                self.kv[index] = torch.empty(
+                    (2, size, config.num_key_value_heads, config.head_dim),
+                    dtype=torch.bfloat16,
+                    device="cuda",
+                )
+            else:
+                conv = layer.conv.layer
+                self.history[index] = torch.zeros(
+                    (1, config.hidden_size, conv.L_cache),
+                    dtype=torch.bfloat16,
+                    device="cuda",
+                )
+        self.graph = None
+
+    def convolution(self, index, layer, x, decoding):
+        state = self.history[index]
+        b, c, v = layer.in_proj(x).transpose(1, 2).chunk(3, dim=1)
+        inputs = torch.cat((state[..., 1:], b * v), dim=-1)
+        state.copy_(inputs[..., -layer.L_cache :])
+        if decoding:
+            y = (state * layer.conv.weight[:, 0, :]).sum(dim=-1, keepdim=True)
+            if layer.bias:
+                y = y + layer.conv.bias[:, None]
+        else:
+            y = F.conv1d(inputs, layer.conv.weight, layer.conv.bias, groups=v.shape[1])
+        return layer.out_proj((c * y).transpose(1, 2).contiguous())
+
+    def attention(self, index, layer, x, rotary, start, sliding):
+        length = x.shape[1]
+        shape = (1, length, -1, layer.head_dim)
+        q = layer.q_norm(layer.q_proj(x).view(shape))
+        k = layer.k_norm(layer.k_proj(x).view(shape))
+        q, k = self.rotate(q, k, *rotary, unsqueeze_dim=2)
+        v = layer.v_proj(x).view(shape)
+        keys, values = self.kv[index].unbind()
+        if start is None:
+            slot = self.position.remainder(self.window) if sliding else self.position
+            keys.index_copy_(0, slot, k[0])
+            values.index_copy_(0, slot, v[0])
+            # A single query attends to all valid entries. Ring order is immaterial.
+            end = (self.position + 1).clamp_max(keys.shape[0])
+            cu_key = torch.cat((self.cu_query[:1], end.to(torch.int32)))
+            out = torch.ops.aten._flash_attention_forward(
+                q[0],
+                keys,
+                values,
+                self.cu_query,
+                cu_key,
+                1,
+                keys.shape[0],
+                0.0,
+                False,
+                False,
+            )[0]
+        else:
+            end = start + length
+            if sliding:
+                previous = torch.arange(
+                    max(0, start - self.window + 1), start, device=x.device
+                )
+                previous = previous.remainder(self.window)
+                k = torch.cat((keys.index_select(0, previous), k[0]))
+                v = torch.cat((values.index_select(0, previous), v[0]))
+                slots = torch.arange(max(0, end - self.window), end, device=x.device)
+                slots = slots.remainder(self.window)
+                keys.index_copy_(0, slots, k[-slots.numel() :])
+                values.index_copy_(0, slots, v[-slots.numel() :])
+            else:
+                keys[start:end].copy_(k[0])
+                values[start:end].copy_(v[0])
+                k, v = keys[:end], values[:end]
+            out = torch.ops.aten._flash_attention_forward(
+                q,
+                k[None],
+                v[None],
+                None,
+                None,
+                length,
+                k.shape[0],
+                0.0,
+                True,
+                False,
+                window_size_left=self.window - 1 if sliding else -1,
+                window_size_right=0,
+            )[0]
+        gate = layer.gate_proj(x).sigmoid().unsqueeze(-1)
+        return layer.o_proj((out.view_as(q) * gate).flatten(2))
+
+    def forward(self, tokens, positions, start, *, need_logits=True):
+        body = self.model.model
+        x = body.embed_tokens(tokens)
+        rotary = {
+            kind: body.rotary_emb(x, positions, layer_type=kind)
+            for kind in body.rotary_emb.rope_type
+        }
+        for index, layer in enumerate(body.layers):
+            norm = layer.operator_norm(x)
+            if layer.is_attention_layer:
+                y = self.attention(
+                    index,
+                    layer.self_attn,
+                    norm,
+                    rotary[layer.layer_type],
+                    start,
+                    layer.layer_type == "sliding_attention",
+                )
+            else:
+                y = self.convolution(index, layer.conv.layer, norm, start is None)
+            x = x + layer.post_operator_norm(y)
+            x = x + layer.post_ffn_norm(layer.feed_forward(layer.ffn_norm(x)))
+        if not need_logits:
+            return None
+        logits = self.model.lm_head(body.embedding_norm(x[:, -1:]))
+        return logits.argmax(dim=-1)
+
+    def step(self):
+        self.token.copy_(self.forward(self.token, self.position[None], None))
+        self.position.add_(1)
+
+    @torch.inference_mode()
+    def capture(self):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                self.position.zero_()
+                self.step()
+            self.position.zero_()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=stream):
+                self.step()
+        torch.cuda.current_stream().wait_stream(stream)
+
+    @torch.inference_mode()
+    def prefill(self, prompt, chunk_size):
+        for state in self.history.values():
+            state.zero_()
+        for start in range(0, prompt.shape[1], chunk_size):
+            chunk = prompt[:, start : start + chunk_size]
+            positions = torch.arange(
+                start, start + chunk.shape[1], device=prompt.device
+            )
+            token = self.forward(
+                chunk,
+                positions[None],
+                start,
+                need_logits=start + chunk.shape[1] == prompt.shape[1],
+            )
+            if token is not None:
+                self.token.copy_(token)
+        self.position.fill_(prompt.shape[1])
+
+    @torch.inference_mode()
+    def generate(self, prompt, output_tokens, chunk_size, stop_ids=()):
+        if (
+            prompt.shape[0] != 1
+            or not prompt.shape[1]
+            or min(output_tokens, chunk_size) < 1
+        ):
+            raise ValueError("Expected one nonempty sequence and positive lengths")
+        if prompt.shape[1] + output_tokens - 1 > self.capacity:
+            raise ValueError("Sequence exceeds the allocated KV cache")
+        start = perf_counter()
+        self.prefill(prompt, chunk_size)
+        first = self.token.item()
+        first_time = perf_counter()
+        ids = [first]
+        for _ in range(output_tokens - 1):
+            if ids[-1] in stop_ids:
+                break
+            if self.graph is None:
+                self.step()
+            else:
+                self.graph.replay()
+            ids.append(self.token.item())
+        return ids, first_time - start, perf_counter() - first_time
