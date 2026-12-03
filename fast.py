@@ -149,8 +149,14 @@ def _decode_qkv(
 
 
 class Runner:
-    def __init__(self, model, capacity, shortlist=False):
-        self.shortlist = Shortlist(model.lm_head.weight) if shortlist else None
+    def __init__(self, model, capacity, shortlist=False, reuse_prefix=False):
+        self.reuse_prefix = reuse_prefix
+        self._prefix = None
+        self.shortlist = (
+            Shortlist(model.lm_head.weight, 4 if shortlist is True else shortlist)
+            if shortlist
+            else None
+        )
         self.model = model
         self.qad = getattr(model, "qad", False)
         self.capacity = capacity
@@ -368,6 +374,7 @@ class Runner:
 
     @torch.inference_mode()
     def capture(self):
+        self.clear_prefix()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -380,11 +387,41 @@ class Runner:
                 self.step()
         torch.cuda.current_stream().wait_stream(stream)
 
-    @torch.inference_mode()
-    def prefill(self, prompt, chunk_size):
+    def clear_prefix(self):
+        self._prefix = None
+
+    def _rolling_state(self):
+        yield from self.history.values()
+        for index, kv in self.kv.items():
+            if self.model.model.layers[index].layer_type == "sliding_attention":
+                yield kv
+
+    def _restore_prefix(self, prompt, chunk_size):
+        cached = self._prefix
+        self._prefix = None
+        if self.reuse_prefix and cached is not None:
+            ids, size, saved = cached
+            length = ids.shape[1]
+            if (
+                size == chunk_size
+                and length < prompt.shape[1]
+                and torch.equal(ids, prompt[:, :length])
+            ):
+                for dest, src in zip(self._rolling_state(), saved, strict=True):
+                    dest.copy_(src)
+                self._prefix = cached
+                return length
         for state in self.history.values():
             state.zero_()
-        for start in range(0, prompt.shape[1], chunk_size):
+        return 0
+
+    @torch.inference_mode()
+    def prefill(self, prompt, chunk_size):
+        # Full attention never overwrites the prefix. Save only rolling buffers
+        # at a complete chunk boundary so FP8 scaling stays identical on replay.
+        first = self._restore_prefix(prompt, chunk_size)
+        boundary = ((prompt.shape[1] - 1) // chunk_size) * chunk_size
+        for start in range(first, prompt.shape[1], chunk_size):
             chunk = prompt[:, start : start + chunk_size]
             positions = torch.arange(
                 start, start + chunk.shape[1], device=prompt.device
@@ -395,6 +432,12 @@ class Runner:
                 start,
                 need_logits=start + chunk.shape[1] == prompt.shape[1],
             )
+            if self.reuse_prefix and start + chunk.shape[1] == boundary:
+                self._prefix = (
+                    prompt[:, :boundary].clone(),
+                    chunk_size,
+                    tuple(x.clone() for x in self._rolling_state()),
+                )
             if token is not None:
                 self.token.copy_(token)
         self.position.fill_(prompt.shape[1])
@@ -438,22 +481,55 @@ def _score(X, W, Scale, Scores, D: tl.constexpr, ROWS: tl.constexpr):
     tl.store(Scores + rows, scores)
 
 
+@triton.jit
+def _score2(X, W, Scale, Scores, D: tl.constexpr, ROWS: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, D // 4)
+    w = tl.load(W + rows[:, None] * (D // 4) + cols[None, :]).to(tl.int32)
+    accum = tl.full((ROWS, D // 4), 0.0, tl.float32)
+    for i in tl.static_range(4):
+        x = tl.load(X + cols + i * (D // 4)).to(tl.float32)
+        accum += (((w >> (2 * i)) & 3).to(tl.float32) * 2.0 - 3.0) * x[None, :]
+    scores = tl.sum(accum, axis=1) * tl.load(Scale + rows)
+    tl.store(Scores + rows, scores)
+
+
+def _pack2(part):
+    # Alternate nearest-level assignment and least-squares fitting of
+    # one scale per vocabulary row for the four levels -3, -1, 1, 3.
+    scale = part.square().mean(1).sqrt().clamp_min_(1e-12) * 0.5
+    for _ in range(3):
+        q = ((part / scale[:, None] + 3) * 0.5).round().clamp_(0, 3)
+        levels = q * 2 - 3
+        scale = ((part * levels).sum(1) / levels.square().sum(1)).clamp_min_(1e-12)
+    a, b, c, d = q.byte().chunk(4, dim=1)
+    return a | (b << 2) | (c << 4) | (d << 6), scale
+
+
 class Shortlist:
-    """Rank vocabulary rows in INT4, then rescore candidates with original weights."""
+    """Rank vocabulary rows in INT2 or INT4, then rescore candidates with original weights."""
 
     @torch.inference_mode()
-    def __init__(self, weight):
+    def __init__(self, weight, bits=4):
+        if bits not in (2, 4):
+            raise ValueError("Expected 2 or 4 shortlist bits")
+        self.score = _score2 if bits == 2 else _score
         self.weight = weight
         rows, width = weight.shape
         if rows % 4 or width != 2048:
             raise ValueError("Expected LFM3 vocabulary projection dimensions")
         self.packed = torch.empty(
-            (rows, width // 2), device=weight.device, dtype=torch.uint8
+            (rows, width * bits // 8), device=weight.device, dtype=torch.uint8
         )
         self.scale = torch.empty(rows, device=weight.device, dtype=torch.float32)
         self.scores = torch.empty_like(self.scale)
         for i in range(0, rows, 4096):
             part = weight[i : i + 4096].float()
+            if bits == 2:
+                packed, scale = _pack2(part)
+                self.packed[i : i + 4096].copy_(packed)
+                self.scale[i : i + 4096].copy_(scale)
+                continue
             scale = part.abs().amax(1).clamp_min_(1e-12) / 7
             self.scale[i : i + 4096].copy_(scale)
             q = ((part / scale[:, None]).round().clamp_(-7, 7) + 8).to(torch.uint8)
@@ -463,7 +539,7 @@ class Shortlist:
 
     def __call__(self, x):
         rows, width = self.weight.shape
-        _score[(rows // 4,)](
+        self.score[(rows // 4,)](
             x, self.packed, self.scale, self.scores, width, 4, num_warps=4
         )
         candidates = self.scores.topk(128, sorted=False).indices.sort().values

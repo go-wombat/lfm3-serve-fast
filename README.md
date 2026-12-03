@@ -22,6 +22,61 @@ Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and 
 
 During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
 
+### Smaller vocabulary ranking table
+
+Use `--shortlist 2` for four-level ranking. Plain `--shortlist` still selects INT4. Both modes rescore 128 candidates with the original weights. INT2 saves 62.5 MiB and fits one scale per row by alternating level assignment and least-squares scale updates. Only the ranking table changes precision.
+
+On the RTX PRO 2000, alternating the two runners in one process gave these median decode rates across three warm runs. Prefix reuse was off.
+
+| Input | INT4 tok/s | INT2 tok/s |
+| ---: | ---: | ---: |
+| 1,024 | 221.1 | 226.4 |
+| 8,192 | 210.9 | 215.6 |
+| 32,768 | 171.1 | 173.9 |
+
+All 908 generated IDs on the 24-prompt comparison matched. On a separate 44-prompt check, the INT4 winner ranked within the first 19 INT2 candidates at all 3,792 measured steps. A different prompt can still produce a different answer.
+
+### Repeated questions about one document
+
+Put the document before the changing question and keep one Python runner alive across calls. The optional cache reuses an exact token prefix up to the last complete chunk before the final chunk. It retains one snapshot of the rolling attention and convolution buffers. Full attention already keeps the prefix in place. A changed prefix, shorter input that cannot use the snapshot, or different chunk size triggers ordinary prefill. The CLI benchmark always runs without prefix reuse.
+
+```python
+from pathlib import Path
+from engine import load_model
+from fast import Runner
+from qad import Q4Linear
+
+model = load_model(Path("/weights"), Path("/weights/LFM3-1.7B-QAD-Q4_0.gguf"))
+for layer in model.modules():
+    if isinstance(layer, Q4Linear):
+        layer.decode = True
+        layer.prepare_fp8(keep_reference=False)
+
+runner = Runner(model, capacity=131072, shortlist=2, reuse_prefix=True)
+runner.capture()
+# Pass successive [1, length] CUDA token tensors to this same runner.
+# ids, ttft, decode = runner.generate(prompt, 64, 1024, stop_ids)
+```
+
+Use one runner per independent conversation or call `runner.clear_prefix()` to invalidate reuse. The runner is single-sequence and must not serve concurrent calls. Cache hits only reduce the time spent reading the prompt.
+
+In a synthetic ledger test, the second question changed the invoice number at the end of the prompt. We compared its first-token time with and without the snapshot, using the same warm runner, INT2 ranking, FP8 prefill and 1,024-token chunks. Each row is one observation. All 16 output IDs matched the fresh pass for each pair.
+
+| Input tokens | Fresh prefill | Matching prefix |
+| ---: | ---: | ---: |
+| 6,021 | 296 ms | 65 ms |
+| 24,622 | 1,421 ms | 13 ms |
+| 101,422 | 9,626 ms | 17 ms |
+
+Hit time depends on how much remains after the saved boundary. A long document can have a very short uncached tail.
+
+### Experiments left out
+
+- Storing global keys and values in FP8 during decode increased 32K throughput from 171 to 194 tok/s, but changed seven of 24 responses. The shipped cache stays BF16.
+- A 2,048-token prefill chunk sometimes reduced prompt time by about 2% but changed FP8 scaling and output IDs. The default stays at 1,024.
+- Changing the Q4 matrix-vector warp count gave small, shape-dependent differences in isolated tests. The existing launch configuration remains in place.
+- A DP4A trial inspired by [cutlass-ysl](https://github.com/SRSWTI/cutlass-ysl) reached 114 tok/s at 1K on the earlier NVFP4 path, below the 118 tok/s baseline.
+
 ### Fused attention and SwiGLU
 
 The QAD path combines query and key normalization with rotary embeddings. During decode the same kernel writes the KV cache. The reduction follows the order used by the pinned PyTorch build for 128-element heads. A different reduction order changed six of 24 test responses. During FP8 prefill, the SwiGLU kernel also collects the maxima needed to scale the next projection.

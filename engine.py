@@ -180,8 +180,11 @@ def main():
     )
     parser.add_argument(
         "--shortlist",
-        action="store_true",
-        help="Approximate vocabulary search with INT4 ranking and BF16 rescoring",
+        nargs="?",
+        type=int,
+        choices=(2, 4),
+        const=4,
+        help="Approximate vocabulary ranking (default 4 bits when enabled) and BF16 rescoring",
     )
     parser.add_argument(
         "--gguf", type=Path, help="LiquidAI LFM3-1.7B QAD-Q4_0 GGUF weights"
