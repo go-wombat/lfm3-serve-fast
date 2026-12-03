@@ -4,7 +4,57 @@ from importlib import import_module
 from time import perf_counter
 
 import torch
+import triton
+import triton.language as tl
 from torch.nn import functional as F
+
+
+@triton.jit
+def _rms(
+    X,
+    MeanSquare,
+    Weight,
+    Residual,
+    Out,
+    EPS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ADD: tl.constexpr,
+):
+    cols = tl.arange(0, WIDTH)
+    offsets = tl.program_id(0) * WIDTH + cols
+    x = tl.load(X + offsets).to(tl.float32)
+    inv = tl.rsqrt(tl.load(MeanSquare + tl.program_id(0)) + EPS)
+    # The checkpoint rounds before multiplying by the learned weight.
+    y = (x * inv).to(tl.bfloat16) * tl.load(Weight + cols)
+    if ADD:
+        y = y.to(tl.bfloat16) + tl.load(Residual + offsets)
+    tl.store(Out + offsets, y)
+
+
+def rms(layer, x, residual=None):
+    width = x.shape[-1]
+    if (
+        width & (width - 1)
+        or not x.is_contiguous()
+        or (residual is not None and not residual.is_contiguous())
+    ):
+        y = layer(x)
+        return y if residual is None else residual + y
+    # Keep the checkpoint reduction order. A Triton tree reduction changed greedy output.
+    mean_square = x.float().square().mean(-1)
+    out = torch.empty_like(x)
+    _rms[(x.numel() // width,)](
+        x,
+        mean_square,
+        layer.weight,
+        residual,
+        out,
+        layer.variance_epsilon,
+        width,
+        residual is not None,
+        num_warps=1 if width <= 128 else 4,
+    )
+    return out
 
 
 class Runner:
@@ -54,8 +104,8 @@ class Runner:
     def attention(self, index, layer, x, rotary, start, sliding):
         length = x.shape[1]
         shape = (1, length, -1, layer.head_dim)
-        q = layer.q_norm(layer.q_proj(x).view(shape))
-        k = layer.k_norm(layer.k_proj(x).view(shape))
+        q = rms(layer.q_norm, layer.q_proj(x).view(shape))
+        k = rms(layer.k_norm, layer.k_proj(x).view(shape))
         q, k = self.rotate(q, k, *rotary, unsqueeze_dim=2)
         v = layer.v_proj(x).view(shape)
         keys, values = self.kv[index].unbind()
@@ -120,7 +170,7 @@ class Runner:
             for kind in body.rotary_emb.rope_type
         }
         for index, layer in enumerate(body.layers):
-            norm = layer.operator_norm(x)
+            norm = rms(layer.operator_norm, x)
             if layer.is_attention_layer:
                 y = self.attention(
                     index,
@@ -132,8 +182,8 @@ class Runner:
                 )
             else:
                 y = self.convolution(index, layer.conv.layer, norm, start is None)
-            x = x + layer.post_operator_norm(y)
-            x = x + layer.post_ffn_norm(layer.feed_forward(layer.ffn_norm(x)))
+            x = rms(layer.post_operator_norm, y, x)
+            x = rms(layer.post_ffn_norm, layer.feed_forward(rms(layer.ffn_norm, x)), x)
         if not need_logits:
             return None
         logits = self.model.lm_head(body.embedding_norm(x[:, -1:]))

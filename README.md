@@ -38,3 +38,17 @@ One sequence, repeated English passage, 64 greedy output tokens. Each length get
 These measurements preceded the final change that skips intermediate vocabulary projections. In a separate check the optimized path matched all 64 reference token IDs at each length. This tests the runtime against the same quantized weights. It does not measure general model quality. With `--verify`, a mismatch in the final sample gives a nonzero exit status.
 
 A separate run filled the 131,072-token window with 131,008 input and 64 output tokens. TTFT was 26.47 s and decode was 35.9 tok/s while another workload shared the GPU. This was a capacity check without reference comparison.
+
+## RMSNorm optimization
+
+The Triton kernel combines inverse scaling, BF16 rounding, learned weights and the optional residual addition. PyTorch still computes the mean square. Moving that reduction into Triton reached 123.8 tok/s at 1K but changed token 43 at 8K, so that variant was discarded.
+
+Same GPU and standalone Docker benchmark as above, comparing the graph runner immediately before and after this change.
+
+| Input | TTFT before → after | Decode tok/s before → after |
+| ---: | ---: | ---: |
+| 1,024 | 58 → 54 ms | 111.8 → 117.6 |
+| 8,192 | 475 → 441 ms | 108.2 → 113.9 |
+| 32,768 | 2,290 → 2,144 ms | 96.5 → 101.0 |
+
+Two timed repetitions per case except the final 32K result, which is a five-run median. An earlier two-run measurement there gave 2,148 ms and 88.6 tok/s. Long-context decode varied between runs. The selected kernel matched all 64 reference IDs at input lengths 255, 256, 257, 1,024, 8,192 and 32,768.
