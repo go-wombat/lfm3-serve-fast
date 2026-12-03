@@ -22,7 +22,23 @@ Only the named GGUF layout is supported. The loader unpacks Q6_K embeddings and 
 
 During multi-token prefill, `--fp8-prefill` uses FP8 matrix products and shares input quantization across projections. Omit it for BF16 prefill. Both FP8 and the optional vocabulary shortlist can change greedy output. For QAD, `--verify` compares against the checkpoint forward pass with the same GGUF weights expanded to BF16. It keeps those extra weights resident and exits nonzero on a mismatch.
 
-### QAD measurements
+### Fused attention and SwiGLU
+
+The QAD path combines query and key normalization with rotary embeddings. During decode the same kernel writes the KV cache. The reduction follows the order used by the pinned PyTorch build for 128-element heads. A different reduction order changed six of 24 test responses. During FP8 prefill, the SwiGLU kernel also collects the maxima needed to scale the next projection.
+
+The table compares commit `8318e0c` with these changes on the same RTX PRO 2000. Both runners used the same weights, FP8 prefill, 1,024-token chunks and vocabulary shortlist. Runs alternated order in one process. Each entry is the median of three timed runs after warmup, with one sequence and 64 output tokens.
+
+| Input | First token before | First token now | Decode before (tok/s) | Decode now (tok/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 55.49 ms | 49.49 ms | 200.25 | 218.54 |
+| 8,192 | 462.91 ms | 415.41 ms | 190.84 | 208.81 |
+| 32,768 | 2,245.18 ms | 2,055.00 ms | 157.30 | 169.76 |
+
+On 24 additional prompts covering extraction, arithmetic, prose, code and synthetic ledgers, the two runners produced identical sequences (908 tokens total, up to 64 per answer). This checks agreement with the previous optimized path. FP8 and vocabulary selection remain approximate.
+
+A separate run at 131,008 input tokens and 64 output tokens measured 14.476 s to first token and 97.4 tok/s. This is one timed sample after warmup. The shorter synthetic cases also matched all 192 reference IDs with `--verify`.
+
+### Earlier QAD measurements at `8318e0c`
 
 RTX PRO 2000 Blackwell 16 GB, one sequence, identical repeated input token IDs, 64 greedy output tokens. Medians of three warm runs. The QAD command above used 1,024-token prefill chunks. The llama.cpp comparison used build b11960, full GPU offload, FlashAttention, one slot and prompt reuse disabled. Times exclude loading and network overhead. The engine measures time through the first token, while llama.cpp reports prompt processing time.
 

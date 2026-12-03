@@ -52,6 +52,27 @@ def _cast_fp8(X, Peak, Out, N: tl.constexpr):
     tl.store(Out + i, tl.maximum(-448.0, tl.minimum(448.0, x / scale)), i < N)
 
 
+@triton.jit
+def _swiglu_peak(Gate, Up, Y, Peaks, N: tl.constexpr):
+    j = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    a = tl.load(Gate + j, j < N, 0).to(tl.float32)
+    b = tl.load(Up + j, j < N, 0)
+    y = ((a * tl.sigmoid(a)).to(tl.bfloat16) * b).to(tl.bfloat16)
+    tl.store(Y + j, y, j < N)
+    tl.store(Peaks + tl.program_id(0), tl.max(tl.abs(y.to(tl.float32)), axis=0))
+
+
+def project_mlp(x, mlp):
+    """Collect FP8 scale candidates while writing the SwiGLU result."""
+    gate, up = project_many(x, mlp.w1, mlp.w3)
+    y = torch.empty_like(gate)
+    peaks = torch.empty(
+        triton.cdiv(y.numel(), 1024), device=x.device, dtype=torch.float32
+    )
+    _swiglu_peak[(peaks.numel(),)](gate, up, y, peaks, y.numel())
+    return _project(y.view(-1, y.shape[-1]), y.shape, peaks, mlp.w2)[0]
+
+
 def project_many(x, *layers):
     """Quantize a common activation once across sibling projections."""
     flat = x.reshape(-1, x.shape[-1]).contiguous()
@@ -59,13 +80,17 @@ def project_many(x, *layers):
         triton.cdiv(flat.numel(), 4096), device=x.device, dtype=torch.float32
     )
     _peak[(peaks.numel(),)](flat, peaks, flat.numel())
+    return _project(flat, x.shape, peaks, *layers)
+
+
+def _project(flat, shape, peaks, *layers):
     scale = peaks.amax().clamp_min_(1e-12).reshape(1) / 448
     packed = torch.empty_like(flat, dtype=torch.float8_e4m3fn)
     _cast_fp8[(triton.cdiv(flat.numel(), 1024),)](flat, scale, packed, flat.numel())
     return tuple(
         torch._scaled_mm(
-            packed, layer.fp8_weight, scale, layer.weight_scale, out_dtype=x.dtype
-        ).view(*x.shape[:-1], layer.shape[0])
+            packed, layer.fp8_weight, scale, layer.weight_scale, out_dtype=flat.dtype
+        ).view(*shape[:-1], layer.shape[0])
         for layer in layers
     )
 

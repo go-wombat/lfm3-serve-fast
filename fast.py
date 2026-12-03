@@ -76,6 +76,78 @@ def _conv_step(B, C, V, State, W, Out, L: tl.constexpr):
     tl.store(Out + ch, tl.load(C + ch) * acc.to(tl.bfloat16))
 
 
+@triton.jit
+def _rotated(X, Weight, Cos, Sin, Out, head, token, dest, EPS: tl.constexpr):
+    # The two halves share one RMS factor. Preserve BF16 rounding before RoPE.
+    j = tl.arange(0, 64)
+    a = tl.load(X + head * 128 + j).to(tl.float32)
+    b = tl.load(X + head * 128 + 64 + j).to(tl.float32)
+    # Match PyTorch's 128-wide FP32 mean. Each warp lane first sums
+    # four adjacent squares in order, then the warp reduces those sums.
+    lane = tl.arange(0, 32)
+    total = tl.full((32,), 0.0, tl.float32)
+    for i in tl.static_range(4):
+        z = tl.load(X + head * 128 + 4 * lane + i).to(tl.float32)
+        total += z * z
+    inv = tl.rsqrt(tl.sum(total, axis=0) / 128 + EPS)
+    a = ((a * inv).to(tl.bfloat16) * tl.load(Weight + j)).to(tl.bfloat16).to(tl.float32)
+    b = (
+        ((b * inv).to(tl.bfloat16) * tl.load(Weight + 64 + j))
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
+    c = tl.load(Cos + token * 128 + j).to(tl.float32)
+    d = tl.load(Sin + token * 128 + j).to(tl.float32)
+    tl.store(Out + dest * 128 + j, a * c - b * d)
+    tl.store(Out + dest * 128 + 64 + j, b * c + a * d)
+
+
+@triton.jit
+def _prefill_qk(Q, K, QW, KW, Cos, Sin, OutQ, OutK, EPS: tl.constexpr):
+    i = tl.program_id(0)
+    token = i // 20
+    h = i % 20
+    if h < 16:
+        row = token * 16 + h
+        _rotated(Q, QW, Cos, Sin, OutQ, row, token, row, EPS)
+    else:
+        row = token * 4 + h - 16
+        _rotated(K, KW, Cos, Sin, OutK, row, token, row, EPS)
+
+
+@triton.jit
+def _decode_qkv(
+    Q,
+    K,
+    V,
+    QW,
+    KW,
+    Cos,
+    Sin,
+    Out,
+    Keys,
+    Values,
+    Pos,
+    Lengths,
+    EPS: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    i = tl.program_id(0)
+    if i < 16:
+        _rotated(Q, QW, Cos, Sin, Out, i, 0, i, EPS)
+    else:
+        pos = tl.load(Pos)
+        slot = pos % WINDOW
+        h = i - 16
+        dest = slot * 4 + h
+        _rotated(K, KW, Cos, Sin, Keys, h, 0, dest, EPS)
+        j = tl.arange(0, 128)
+        tl.store(Values + dest * 128 + j, tl.load(V + h * 128 + j))
+        if h == 0:
+            tl.store(Lengths, 0)
+            tl.store(Lengths + 1, tl.minimum(pos + 1, WINDOW))
+
+
 class Runner:
     def __init__(self, model, capacity, shortlist=False):
         self.shortlist = Shortlist(model.lm_head.weight) if shortlist else None
@@ -83,6 +155,15 @@ class Runner:
         self.qad = getattr(model, "qad", False)
         self.capacity = capacity
         config = model.config
+        # The fused kernels map one program to each of 16 query and 4 KV heads.
+        if self.qad and (
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            config.head_dim,
+        ) != (16, 4, 128):
+            raise ValueError(
+                "QAD kernels require 16 query heads, 4 KV heads and head dimension 128"
+            )
         self.window = config.sliding_window
         self.rotate = import_module(type(model).__module__).apply_rotary_pos_emb
         self.position = torch.zeros(1, dtype=torch.long, device="cuda")
@@ -144,18 +225,58 @@ class Runner:
                 layer.v_proj(x),
                 layer.gate_proj(x),
             )
-        q = rms(layer.q_norm, q.view(shape))
-        k = rms(layer.k_norm, k.view(shape))
-        q, k = self.rotate(q, k, *rotary, unsqueeze_dim=2)
-        v = v.view(shape)
         keys, values = self.kv[index].unbind()
+        if self.qad and start is None:
+            rotated = torch.empty_like(q).view(shape)
+            cu_key = torch.empty_like(self.cu_query)
+            _decode_qkv[(20,)](
+                q,
+                k,
+                v,
+                layer.q_norm.weight,
+                layer.k_norm.weight,
+                *rotary,
+                rotated,
+                keys,
+                values,
+                self.position,
+                cu_key,
+                layer.q_norm.variance_epsilon,
+                keys.shape[0],
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+            q = rotated
+        elif self.qad:
+            out_q = torch.empty_like(q).view(shape)
+            out_k = torch.empty_like(k).view(shape)
+            _prefill_qk[(20 * length,)](
+                q,
+                k,
+                layer.q_norm.weight,
+                layer.k_norm.weight,
+                *rotary,
+                out_q,
+                out_k,
+                layer.q_norm.variance_epsilon,
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+            q, k, v = out_q, out_k, v.view(shape)
+        else:
+            q = rms(layer.q_norm, q.view(shape))
+            k = rms(layer.k_norm, k.view(shape))
+            q, k = self.rotate(q, k, *rotary, unsqueeze_dim=2)
+            v = v.view(shape)
         if start is None:
-            slot = self.position.remainder(self.window) if sliding else self.position
-            keys.index_copy_(0, slot, k[0])
-            values.index_copy_(0, slot, v[0])
-            # A single query attends to all valid entries. Ring order is immaterial.
-            end = (self.position + 1).clamp_max(keys.shape[0])
-            cu_key = torch.cat((self.cu_query[:1], end.to(torch.int32)))
+            if not self.qad:
+                slot = (
+                    self.position.remainder(self.window) if sliding else self.position
+                )
+                keys.index_copy_(0, slot, k[0])
+                values.index_copy_(0, slot, v[0])
+                end = (self.position + 1).clamp_max(keys.shape[0])
+                cu_key = torch.cat((self.cu_query[:1], end.to(torch.int32)))
             out = torch.ops.aten._flash_attention_forward(
                 q[0],
                 keys,
@@ -227,10 +348,9 @@ class Runner:
             mlp = layer.feed_forward
             norm = rms(layer.ffn_norm, x, fused=fused)
             if self.qad and norm.shape[1] > 1 and mlp.w1.fp8:
-                from qad import project_many
+                from qad import project_mlp
 
-                gate, up = project_many(norm, mlp.w1, mlp.w3)
-                y = mlp.w2(F.silu(gate) * up)
+                y = project_mlp(norm, mlp)
             else:
                 y = mlp(norm)
             x = rms(layer.post_ffn_norm, y, x, fused)
