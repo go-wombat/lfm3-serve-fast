@@ -286,11 +286,17 @@ impl Engine {
     }
     unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
-        let proj = |w: &Buf, input, out, k, rows| {
-            check(linear(w.0, input, out, work.scratch.0, n, k, rows))
-        };
         embed(self.vocab.0, self.ids.0, x, n);
-        for (l, state) in self.layers.iter().zip(&self.cache.states) {
+        for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
+            // The final layer is a seven-tap convolution followed by token-local
+            // operations. Only its last output and seven history rows survive.
+            let last = index + 1 == self.layers.len();
+            let skip = if last { (n - 7).max(0) } else { 0 };
+            let x = x.byte_add(skip as usize * 4096);
+            let n = n - skip;
+            let proj = |w: &Buf, input, out, k, rows| {
+                check(linear(w.0, input, out, work.scratch.0, n, k, rows))
+            };
             rms_norm(x, l.before.0, y, n, 0);
             match &l.op {
                 Op::Conv {
@@ -300,6 +306,9 @@ impl Engine {
                 } => {
                     proj(input, y, a, 2048, 6144)?;
                     conv(a, filter.0, state.0, z, n);
+                    if last && !final_chunk {
+                        break;
+                    }
                     proj(output, z, y, 2048, 2048)?;
                 }
                 Op::Att {

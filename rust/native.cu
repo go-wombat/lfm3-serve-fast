@@ -324,14 +324,21 @@ __global__ void silu_kernel(B *g, const B *u) {
 extern "C" void silu(B *g, const B *u, int n) {
   silu_kernel<<<30 * n, 256, 0, stream>>>(g, u);
 }
+// Only the first tile reads the previous chunk. It also owns the state
+// update, so later tiles can run independently using six rows of overlap.
 __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
-  int j = blockIdx.x * 128 + threadIdx.x;
+  int j = blockIdx.x * 128 + threadIdx.x, start = blockIdx.y * 16;
   B h[7], f[7];
   for (int i = 0; i < 7; i++) {
-    h[i] = state[i * 2048 + j];
+    if (!start)
+      h[i] = state[i * 2048 + j];
+    else {
+      const B *p = x + (start - 7 + i) * 6144 + j;
+      h[i] = p[0] * p[4096];
+    }
     f[i] = B(w[j * 7 + i]);
   }
-  for (int t = 0; t < n; t++) {
+  for (int t = start; t < min(start + 16, n); t++) {
     const B *p = x + t * 6144 + j;
     for (int i = 0; i < 6; i++)
       h[i] = h[i + 1];
@@ -341,11 +348,17 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
       a += n == 1 ? float(h[i] * f[i]) : float(h[i]) * float(f[i]);
     y[t * 2048 + j] = p[2048] * B(a);
   }
-  for (int i = 0; i < 7; i++)
-    state[i * 2048 + j] = h[i];
+  if (!start)
+    for (int i = 0; i < 7; i++) {
+      if (n > 16) {
+        const B *p = x + (n - 7 + i) * 6144 + j;
+        h[i] = p[0] * p[4096];
+      }
+      state[i * 2048 + j] = h[i];
+    }
 }
 extern "C" void conv(const B *x, const float *w, B *state, B *y, int n) {
-  conv_kernel<<<16, 128, 0, stream>>>(x, w, state, y, n);
+  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(x, w, state, y, n);
 }
 __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
                        const float *kw, B *kv, const int *pos, int cap,
