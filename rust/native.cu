@@ -78,21 +78,48 @@ __device__ float sum(float x) {
   __syncthreads();
   return x;
 }
-__global__ void norm_kernel(const B *x, const float *w, B *y, bool add) {
-  int i = blockIdx.x * 2048;
+// Keep the same reduction order and BF16 rounding across both normalizations.
+__device__ void normalize(B (&v)[8], const float *w) {
   float a = 0;
-  for (int j = threadIdx.x; j < 2048; j += 256) {
-    float v = x[i + j];
-    a += v * v;
-  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    a += float(v[j]) * float(v[j]);
   float inv = rsqrtf(sum(a) / 2048 + 1e-5f);
-  for (int j = threadIdx.x; j < 2048; j += 256) {
-    B v = B(float(x[i + j]) * inv) * B(w[j]);
-    y[i + j] = add ? y[i + j] + v : v;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    v[j] = B(float(v[j]) * inv) * B(w[threadIdx.x + 256 * j]);
+}
+template <bool Add, bool Next>
+__global__ void norm_kernel(B *x, const float *w, B *y, const float *next) {
+  int i = blockIdx.x * 2048 + threadIdx.x;
+  B v[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    v[j] = x[i + 256 * j];
+  normalize(v, w);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    int k = i + 256 * j;
+    if (Add)
+      v[j] = y[k] + v[j];
+    y[k] = v[j];
+  }
+  if (Next) {
+    normalize(v, next);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      x[i + 256 * j] = v[j];
   }
 }
-extern "C" void rms_norm(const B *x, const float *w, B *y, int n, int add) {
-  norm_kernel<<<n, 256, 0, stream>>>(x, w, y, add);
+extern "C" void rms_norm(B *x, const float *w, B *y, int n, int add) {
+  if (add)
+    norm_kernel<true, false><<<n, 256, 0, stream>>>(x, w, y, nullptr);
+  else
+    norm_kernel<false, false><<<n, 256, 0, stream>>>(x, w, y, nullptr);
+}
+extern "C" void residual_norm(B *x, const float *w, B *residual,
+                              const float *next, int n) {
+  norm_kernel<true, true><<<n, 256, 0, stream>>>(x, w, residual, next);
 }
 __device__ B q6(const U *row, int j) {
   const U *b = row + 210 * (j / 256);
@@ -145,17 +172,34 @@ extern "C" int pack_vocabulary(const U *vocab, U *codes, float *scale) {
 }
 __global__ void rank_rows(const U *w, const float *scale, const B *x,
                           float *out) {
-  int r = blockIdx.x * 4 + threadIdx.x / 32;
-  float v = 0;
+  // Share each activation across four vocabulary rows in the same warp.
+  int row = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+  float v[4] = {};
+#pragma unroll 4
   for (int j = threadIdx.x % 32; j < 512; j += 32) {
-    int q = w[r * 512 + j];
+    unsigned q[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-      v += float(x[j + 512 * i]) * (2 * ((q >> (2 * i)) & 3) - 3);
+    for (int h = 0; h < 4; ++h)
+      q[h] = w[(row + h) * 512 + j];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float f = x[j + 512 * i];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        // At 2^23 the FP32 spacing is one. Insert twice the code and
+        // subtract 2^23 + 3 to recover exactly -3, -1, 1 or 3.
+        unsigned code = (q[h] >> (2 * i)) & 3;
+        float level = __uint_as_float(0x4b000000u | (code << 1)) - 8388611.f;
+        v[h] += f * level;
+      }
+    }
   }
-  v = warp_sum(v);
-  if (!(threadIdx.x % 32))
-    out[r] = v * scale[r];
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    float score = warp_sum(v[h]);
+    if (!(threadIdx.x % 32))
+      out[row + h] = score * scale[row + h];
+  }
 }
 // Each group contributes its best 128. No global winner can be discarded.
 __global__ void select_rows(const float *score, const int *in, int *out,
@@ -197,7 +241,7 @@ __global__ void best(const float *s, const int *ids, int *id, int *pos, int n) {
 }
 extern "C" void head(const U *w, const U *codes, const float *scale, const B *x,
                      float *s, int *tmp, int *id, int *pos, int n) {
-  rank_rows<<<32000, 128, 0, stream>>>(codes, scale, x, s);
+  rank_rows<<<8000, 128, 0, stream>>>(codes, scale, x, s);
   int *a = tmp, *b = tmp + 16000;
   select_rows<<<125, 128, 0, stream>>>(s, nullptr, a, 128000);
   select_rows<<<16, 128, 0, stream>>>(s, a, b, 16000);

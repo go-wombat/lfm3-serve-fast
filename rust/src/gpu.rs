@@ -19,6 +19,7 @@ extern "C" {
     fn drop_graph(g: P);
     fn error_text(e: i32) -> *const c_char;
     fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
+    fn residual_norm(x: P, w: P, residual: P, next: P, n: i32);
     fn embed(w: P, ids: P, y: P, n: i32);
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
@@ -297,7 +298,9 @@ impl Engine {
             let proj = |w: &Buf, input, out, k, rows| {
                 check(linear(w.0, input, out, work.scratch.0, n, k, rows))
             };
-            rms_norm(x, l.before.0, y, n, 0);
+            if index == 0 || skip > 0 {
+                rms_norm(x, l.before.0, y, n, 0);
+            }
             match &l.op {
                 Op::Conv {
                     input,
@@ -347,13 +350,17 @@ impl Engine {
                     proj(output, z, y, 2048, 2048)?;
                 }
             }
-            rms_norm(y, l.after.0, x, n, 1);
-            rms_norm(x, l.ff.0, y, n, 0);
+            residual_norm(y, l.after.0, x, l.ff.0, n);
             proj(&l.gate, y, a, 2048, 7680)?;
             proj(&l.up, y, b, 2048, 7680)?;
             silu(a, b, n);
             proj(&l.down, a, y, 7680, 2048)?;
-            rms_norm(y, l.post.0, x, n, 1);
+            // The last convolution reads a trimmed slice at the start of y.
+            if last || (index + 2 == self.layers.len() && n > 7) {
+                rms_norm(y, l.post.0, x, n, 1);
+            } else {
+                residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
+            }
         }
         if final_chunk {
             rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);

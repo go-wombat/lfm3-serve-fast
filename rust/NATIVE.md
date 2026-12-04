@@ -21,22 +21,24 @@ All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Core
 
 The cache grows in 1,024-token increments and shrinks when a request needs less than half its capacity. Matching prompt chunks reuse global KV rows and a snapshot of the sliding windows and convolution history.
 
-On RTX PRO 2000, a short request uses 1,414 MiB VRAM. At 131,007 input tokens plus 65 generated tokens, observed VRAM reached 3,012 MiB and settled at 2,960 MiB. The next short request returned to 1,414 MiB. Host PSS was 573 MiB after that run.
+On RTX PRO 2000, a short request uses 1,414 MiB VRAM. At 131,007 input tokens plus 65 generated tokens, observed VRAM reached 3,034 MiB. The next short request returned to 1,414 MiB.
 
 ## Single request
 
 Both builds keep all weights on the GPU. The 30-token invoice measurement is median warm HTTP latency for one output token. Longer prompts use local streaming HTTP, repeated project notes and 65 generated tokens.
 
-| Input | First output before | First output after | Decode tok/s |
-|---:|---:|---:|---:|
-| 30 | 13.51 ms | 10.77 ms | — |
-| 1,024 | 113.1 ms | 90.6 ms | 215 |
-| 8,192 | 809 ms | 626 ms | 196 |
-| 32,768 | 3.69 s | 2.95 s | 160 |
-| 131,007 | 22.12 s | 19.05 s | 94 |
+| Input | First output before | First output now | Previous tok/s | Current tok/s |
+|---:|---:|---:|---:|---:|
+| 30 | 10.77 ms | 10.32 ms | — | — |
+| 1,024 | 90.6 ms | 117.4 ms | 214.7 | 247.3 |
+| 8,192 | 626 ms | 618 ms | 196.4 | 224.2 |
+| 32,768 | 2.95 s | 2.93 s | 160.3 | 178.3 |
+| 131,007 | 19.05 s | 18.95 s | 93.5 | 98.4 |
 
-The 1K through 32K rows were measured before the final short-prompt kernel tuning. The 30-token and full-window rows use the deployed build.
+The baseline is the previous GPU-only release series through e25a737. A separate warm 1K request after a different prompt took 88.8 ms to first output and generated 246.9 tokens/s.
 
+- Fusing adjacent residual and input normalizations removes 47 kernel launches per generated token. In isolation, those pairs took 64 µs combined versus 252 µs separately. See [Ada-MK](https://arxiv.org/abs/2605.11581) for related fusion work.
+- Each warp now ranks four vocabulary rows using the same activations. Ranking fell from 571 to 290 µs. All 128,000 FP32 scores matched bit for bit on a synthetic input. The existing top-128 sort took only 27 µs, so we kept it after reviewing [Dr. Top-k](https://arxiv.org/abs/2109.08219).
 - Convolution runs in parallel over 16-token tiles. At 1,024 tokens the kernel took 16.3 µs versus 176.6 µs, with identical output and history.
 - Only seven positions reach the last convolution. Intermediate chunks skip the remaining projections in that layer.
 - For full 1,024-token chunks the server prefers 256×128 or 128×128 tiles among the zero-workspace algorithms offered by cuBLASLt.
