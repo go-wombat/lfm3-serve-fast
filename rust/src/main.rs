@@ -5,8 +5,40 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 4 {
-        return Err("usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS".into());
+    let usage = "usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS [--layer-loop [START END PASSES [SCALE]]]";
+    if args.len() < 4 {
+        return Err(usage.into());
     }
-    chat::Chat::load(Path::new(&args[1]), Path::new(&args[2]))?.serve(&args[3])
+    let looping = match &args[4..] {
+        [] => None,
+        [flag, rest @ ..] if flag == "--layer-loop" => {
+            let (start, end, passes) = match rest {
+                [] => (8, 11, 2),
+                [a, b, k] | [a, b, k, _] => (
+                    a.parse::<usize>()?,
+                    b.parse::<usize>()?,
+                    k.parse::<usize>()?,
+                ),
+                _ => return Err(usage.into()),
+            };
+            if start > end || end >= 23 || !(2..=8).contains(&passes) {
+                return Err("expected 0 <= start <= end <= 22 and 2 <= passes <= 8".into());
+            }
+            let scale = match rest.get(3) {
+                Some(s) => s.parse::<f32>()?,
+                None => 1.0 / passes as f32,
+            };
+            if !(scale > 0.0 && scale <= 1.0) {
+                return Err("expected 0 < scale <= 1".into());
+            }
+            Some(gpu::LayerLoop {
+                start,
+                end,
+                passes,
+                scale,
+            })
+        }
+        _ => return Err(usage.into()),
+    };
+    chat::Chat::load(Path::new(&args[1]), Path::new(&args[2]), looping)?.serve(&args[3])
 }

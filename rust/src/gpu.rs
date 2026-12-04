@@ -3,6 +3,7 @@ use std::{
     ffi::{c_char, c_void, CStr},
     path::Path,
     ptr::null_mut,
+    rc::Rc,
 };
 type P = *mut c_void;
 extern "C" {
@@ -20,7 +21,6 @@ extern "C" {
     fn error_text(e: i32) -> *const c_char;
     fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
     fn residual_norm(x: P, w: P, residual: P, next: P, n: i32);
-    fn blend(x: P, base: P, scale: f32, n: i32);
     fn embed(w: P, ids: P, y: P, n: i32);
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
@@ -98,6 +98,12 @@ enum Op {
         local: bool,
     },
 }
+pub struct LayerLoop {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+    pub scale: f32,
+}
 struct Layer {
     before: Buf,
     after: Buf,
@@ -109,11 +115,23 @@ struct Layer {
     op: Op,
 }
 impl Layer {
-    fn load(f: &FileMap, i: usize) -> Result<Self> {
+    fn load(f: &FileMap, i: usize, scale: f32) -> Result<Self> {
         let get = |key: &str, dims: &[usize], ty| {
             Buf::load(f.tensor(&format!("blk.{i}.{key}"), dims, ty)?)
         };
-        let norm = |key| get(key, &[2048], 0);
+        let norm = |key: &str| get(key, &[2048], 0);
+        // Scale each residual branch after normalization, on every visit.
+        let post_norm = |key: &str| -> Result<Buf> {
+            if scale == 1.0 {
+                return norm(key);
+            }
+            let mut bytes = f.tensor(&format!("blk.{i}.{key}"), &[2048], 0)?.to_vec();
+            for word in bytes.chunks_exact_mut(4) {
+                let value = f32::from_le_bytes(word.try_into()?);
+                word.copy_from_slice(&(value * scale).to_le_bytes());
+            }
+            Buf::load(&bytes)
+        };
         let mat = |key: &str, k, n| {
             let src = f.tensor(&format!("blk.{i}.{key}"), &[k, n], 2)?;
             let mut packed = vec![0; src.len()];
@@ -149,9 +167,9 @@ impl Layer {
         Ok(Self {
             op,
             before: norm("attn_norm")?,
-            after: norm("post_attention_norm")?,
+            after: post_norm("post_attention_norm")?,
             ff: norm("ffn_norm")?,
-            post: norm("post_ffw_norm")?,
+            post: post_norm("post_ffw_norm")?,
             gate: mat("ffn_gate", 2048, 7680)?,
             up: mat("ffn_up", 2048, 7680)?,
             down: mat("ffn_down", 7680, 2048)?,
@@ -162,20 +180,8 @@ const CHUNK: usize = 1024;
 // Preserve the previous sliding window while writing the next prompt chunk.
 const RING: usize = CHUNK + 256;
 pub const LIMIT: usize = 131072;
-#[derive(Clone, Copy, PartialEq)]
-pub struct LayerLoop {
-    pub start: usize,
-    pub end: usize,
-    pub passes: usize,
-    pub scale: f32,
-}
-
 #[derive(Default)]
 struct Cache {
-    // Each visit shares weights but owns its KV or convolution history.
-    order: Vec<usize>,
-    looping: Option<LayerLoop>,
-    base: Option<Buf>,
     prefix: Vec<u32>,
     saved: Vec<Buf>,
     graph: Option<Graph>,
@@ -211,7 +217,7 @@ impl Workspace {
 }
 pub struct Engine {
     cache: Cache,
-    layers: Vec<Layer>,
+    layers: Vec<Rc<Layer>>,
     vocab: Buf,
     codes: Buf,
     scale: Buf,
@@ -222,10 +228,29 @@ pub struct Engine {
     scores: Buf,
 }
 impl Engine {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, looping: Option<LayerLoop>) -> Result<Self> {
         check(unsafe { init() })?;
         let f = FileMap::open(path)?;
-        let layers = (0..24).map(|i| Layer::load(&f, i)).collect::<Result<_>>()?;
+        let mut layers = Vec::with_capacity(24);
+        for i in 0..24 {
+            let scale = looping
+                .as_ref()
+                .filter(|cfg| (cfg.start..=cfg.end).contains(&i))
+                .map_or(1.0, |cfg| cfg.scale);
+            layers.push(Rc::new(Layer::load(&f, i, scale)?));
+        }
+        if let Some(cfg) = looping {
+            // Each visit gets its own cache entry. Only the weights are shared.
+            let block = layers[cfg.start..=cfg.end].to_vec();
+            layers.splice(
+                cfg.start..=cfg.end,
+                (0..cfg.passes).flat_map(|_| block.iter().cloned()),
+            );
+            eprintln!(
+                "Looping layers {}–{}, {} passes, scale {}",
+                cfg.start, cfg.end, cfg.passes, cfg.scale
+            );
+        }
         let codes = Buf::new(128000 * 512)?;
         let scale = Buf::new(128000 * 4)?;
         let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
@@ -244,35 +269,20 @@ impl Engine {
         })
     }
     // Allocate only between requests. Captured addresses stay valid until growth.
-    fn prepare(&mut self, length: usize, looping: Option<LayerLoop>) -> Result<()> {
+    pub fn prepare(&mut self, length: usize) -> Result<()> {
         if !(1..=LIMIT).contains(&length) {
             return Err("context exceeds 131072 tokens".into());
         }
         let capacity = length.next_multiple_of(CHUNK);
-        if self.cache.looping != looping
-            || self.cache.capacity < capacity
+        if self.cache.capacity < capacity
             || self.cache.capacity > 2 * capacity
             || self.cache.graph.is_none()
         {
             self.cache = Cache::default();
-            let mut order: Vec<_> = (0..self.layers.len()).collect();
-            if let Some(cfg) = looping {
-                order.splice(
-                    cfg.start..=cfg.end,
-                    (0..cfg.passes).flat_map(|_| cfg.start..=cfg.end),
-                );
-                if cfg.scale != 1.0 {
-                    self.cache.base = Some(Buf::new(CHUNK * 4096)?);
-                }
-            }
-            self.cache.looping = looping;
-            self.cache.order = order;
             let states = self
-                .cache
-                .order
+                .layers
                 .iter()
-                .map(|&i| {
-                    let l = &self.layers[i];
+                .map(|l| {
                     Buf::new(match l.op {
                         Op::Conv { .. } => 7 * 2048 * 2,
                         Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
@@ -295,8 +305,7 @@ impl Engine {
     // rings need a snapshot at the last complete, non-final prompt chunk.
     fn snapshot(&mut self, restore: bool) -> Result<()> {
         let mut index = 0;
-        for (&i, state) in self.cache.order.iter().zip(&self.cache.states) {
-            let layer = &self.layers[i];
+        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
             if matches!(layer.op, Op::Att { local: false, .. }) {
                 continue;
             }
@@ -317,26 +326,17 @@ impl Engine {
     unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         embed(self.vocab.0, self.ids.0, x, n);
-        let order = &self.cache.order;
-        let mix = self.cache.looping.zip(self.cache.base.as_ref());
-        let mut normalized = false;
-        for (index, (&i, state)) in order.iter().zip(&self.cache.states).enumerate() {
-            let l = &self.layers[i];
-            if let Some((cfg, base)) = mix {
-                if i == cfg.start {
-                    check(copy_state(base.0, x, n as usize * 4096))?;
-                }
-            }
+        for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
             // The final layer is a seven-tap convolution followed by token-local
             // operations. Only its last output and seven history rows survive.
-            let last = index + 1 == order.len();
+            let last = index + 1 == self.layers.len();
             let skip = if last { (n - 7).max(0) } else { 0 };
             let x = x.byte_add(skip as usize * 4096);
             let n = n - skip;
             let proj = |w: &Buf, input, out, k, rows| {
                 check(linear(w.0, input, out, work.scratch.0, n, k, rows))
             };
-            if !normalized {
+            if index == 0 || skip > 0 {
                 rms_norm(x, l.before.0, y, n, 0);
             }
             match &l.op {
@@ -394,15 +394,10 @@ impl Engine {
             silu(a, b, n);
             proj(&l.down, a, y, 7680, 2048)?;
             // The last convolution reads a trimmed slice at the start of y.
-            let finish = mix.filter(|(cfg, _)| i == cfg.end);
-            normalized = !last && !(index + 2 == order.len() && n > 7) && finish.is_none();
-            if normalized {
-                residual_norm(y, l.post.0, x, self.layers[order[index + 1]].before.0, n);
-            } else {
+            if last || (index + 2 == self.layers.len() && n > 7) {
                 rms_norm(y, l.post.0, x, n, 1);
-                if let Some((cfg, base)) = finish {
-                    blend(x, base.0, cfg.scale, n);
-                }
+            } else {
+                residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
             }
         }
         if final_chunk {
@@ -432,13 +427,12 @@ impl Engine {
         &mut self,
         ids: &[u32],
         limit: usize,
-        looping: Option<LayerLoop>,
         mut emit: impl FnMut(u32) -> Result<bool>,
     ) -> Result<()> {
         if ids.is_empty() || limit == 0 || limit > LIMIT || ids.iter().any(|&i| i >= 128000) {
             return Err("invalid tokens or limit".into());
         }
-        self.prepare(ids.len() + limit - 1, looping)?;
+        self.prepare(ids.len() + limit - 1)?;
         let mut offset = self.cache.prefix.len();
         if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
             self.snapshot(true)?;
@@ -446,8 +440,7 @@ impl Engine {
         } else {
             offset = 0;
             self.cache.prefix.clear();
-            for (&i, b) in self.cache.order.iter().zip(&self.cache.states) {
-                let l = &self.layers[i];
+            for (l, b) in self.layers.iter().zip(&self.cache.states) {
                 if matches!(l.op, Op::Conv { .. }) {
                     b.zero()?
                 }

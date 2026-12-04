@@ -17,25 +17,31 @@ The server supports /health, /v1/models and /v1/chat/completions with greedy dec
 
 ## Layer looping
 
-Add `layer_loop` to the JSON body of `POST /v1/chat/completions` to repeat a block for one request.
+Start the engine with `--layer-loop` to run layers 8–11 twice for every request. Omit the flag for ordinary inference. The HTTP API stays unchanged.
 
-```json
-{
-  "model": "lfm3-1.7b",
-  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
-  "layer_loop": {"start": 10, "end": 13, "passes": 2}
-}
+```sh
+target/release/lfm3 /models/model.gguf /weights 127.0.0.1:8080 --layer-loop
 ```
 
-Layers are zero-based and both endpoints are included. The example runs 0–9, 10–13 twice, then 14–23. Choose layers 0–22. The final convolution keeps its short history optimization. Omit the field or set it to `false` for ordinary inference.
+The preset follows [vaultpls/LFM3-1.7B-Looped](https://huggingface.co/vaultpls/LFM3-1.7B-Looped). At load time the engine halves both post-norm weights in the selected layers. The two visits share weights and keep independent KV and convolution state.
 
-- `passes` counts total visits, defaults to 2 and accepts 2–8.
-- `scale` defaults to `1 / passes`. Each pass returns `input + scale * (output - input)`. Set it to 1 for a plain repeat.
-- Prompt and decode use the same order. Visits share GPU weights and keep independent KV and convolution state. Changing the setting clears the prefix cache and rebuilds the decode graph.
+To customize the preset, pass `--layer-loop START END PASSES [SCALE]`. Layers are zero-based, inclusive, and limited to 0–22. Choose 2–8 passes. Scale defaults to `1 / PASSES`. Use 1 for a plain repeat.
 
-On the first 40 GSM8K test questions, ordinary inference scored 25/40, two passes over layers 10–13 scored 25/40 at scale 0.5 and 21/40 at scale 1. We appended “Show brief calculations. End with the final number after ####.” and scored the last number after the marker within 192 generated tokens. At 1K input, decode ran at 244, 211 and 212 tokens/s respectively. Short-request VRAM was 1,414, 1,424 and 1,420 MiB.
+For Docker Compose with the executable and positional arguments in `entrypoint`, set `command: ${LFM3_ARGS:-}` and start the service.
 
-See [Inner Loop Inference](https://arxiv.org/abs/2602.14759) and [Training-Free Looped Transformers](https://arxiv.org/abs/2605.23872).
+```sh
+LFM3_ARGS=--layer-loop docker compose up -d lfm3
+```
+
+On our QAD Q4 build the preset improved math and lost ground on ARC. The published vaultpls scores use LFM3-Base.
+
+| Local test | Default | Loop 8–11 |
+|---|---:|---:|
+| GSM8K | 25/40 | 28/40 |
+| ARC-Easy | 84/100 | 79/100 |
+| ARC-Challenge | 60/100 | 57/100 |
+
+GSM8K uses the first 40 test questions, a 192-token limit and the final number after `####`. ARC uses the first five training examples and first 100 test questions per split. We scored the leading answer label in a 32-token chat completion. Missing labels counted as incorrect.
 
 ## Memory
 

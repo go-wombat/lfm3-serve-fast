@@ -17,46 +17,7 @@ pub struct Chat {
     env: Environment<'static>,
     engine: Engine,
 }
-fn layer_loop(v: &Value) -> Result<Option<LayerLoop>> {
-    if v.is_null() || v == false {
-        return Ok(None);
-    }
-    let obj = v
-        .as_object()
-        .ok_or("layer_loop must be an object or false")?;
-    if obj
-        .keys()
-        .any(|k| !matches!(k.as_str(), "start" | "end" | "passes" | "scale"))
-    {
-        return Err("unknown layer_loop field".into());
-    }
-    let start = v["start"].as_u64().ok_or("expected layer_loop.start")?;
-    let end = v["end"].as_u64().ok_or("expected layer_loop.end")?;
-    let passes = obj
-        .get("passes")
-        .unwrap_or(&json!(2))
-        .as_u64()
-        .ok_or("expected integer passes")?;
-    if start > end || end >= 23 || !(2..=8).contains(&passes) {
-        return Err("expected 0 <= start <= end <= 22 and 2 <= passes <= 8".into());
-    }
-    let scale = match obj.get("scale") {
-        Some(a) => a.as_f64().ok_or("expected numeric scale")? as f32,
-        None => 1.0 / passes as f32,
-    };
-    if !(scale > 0.0 && scale <= 1.0) {
-        return Err("expected 0 < scale <= 1".into());
-    }
-    Ok(Some(LayerLoop {
-        start: start as usize,
-        end: end as usize,
-        passes: passes as usize,
-        scale,
-    }))
-}
-
 struct Prompt {
-    looping: Option<LayerLoop>,
     ids: Vec<u32>,
     limit: usize,
     tools: Vec<Value>,
@@ -64,7 +25,7 @@ struct Prompt {
     think: bool,
 }
 impl Chat {
-    pub fn load(model: &Path, root: &Path) -> Result<Self> {
+    pub fn load(model: &Path, root: &Path, looping: Option<LayerLoop>) -> Result<Self> {
         let tok = Tokenizer::from_file(root.join("tokenizer.json"))?;
         let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
             .replace("{%- generation -%}", "")
@@ -84,7 +45,7 @@ impl Chat {
         Ok(Self {
             tok,
             env,
-            engine: Engine::load(model)?,
+            engine: Engine::load(model, looping)?,
         })
     }
     fn prompt(&self, d: &Value) -> Result<Prompt> {
@@ -146,7 +107,6 @@ impl Chat {
             return Err("invalid length or context exceeded".into());
         }
         Ok(Prompt {
-            looping: layer_loop(&d["layer_loop"])?,
             ids,
             limit,
             tools,
@@ -324,7 +284,7 @@ impl Chat {
         let mut count = 0;
         let result = (|| -> Result<()> {
             send(json!({"role":"assistant"}))?;
-            self.engine.generate(&p.ids, p.limit, p.looping, |token| {
+            self.engine.generate(&p.ids, p.limit, |token| {
                 count += 1;
                 if let Some(text) = decoder.step(token)? {
                     out.feed(&text, false, &p, &id, &mut send)?
