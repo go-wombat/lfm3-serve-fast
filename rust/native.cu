@@ -373,35 +373,49 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
     dest[cap * 512 + j + 64] = src[j + 64];
   }
 }
-// One warp accumulates a numerically stable partial softmax for a head.
-// Four warps consume the same KV rows for a group of four query heads.
+// A long-context warp loads each KV row once for four query heads.
+// Short windows use one head per warp to keep more warps active.
+template <int heads>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
-  int h = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32, p = *pos;
-  float x[4], a[4] = {}, m = -INFINITY, z = 0;
-  for (int j = 0; j < 4; j++)
-    x[j] = q[h * 128 + l + 32 * j];
-  for (int i = (local ? max(0, p - 255) : 0) + int(blockIdx.z); i <= p;
-       i += splits) {
-    const B *k = kv + (local ? i % cap : i) * 512 + h / 4 * 128 + l;
-    float s = 0;
+  int h = (blockIdx.x * 4 + threadIdx.x / 32) * heads, l = threadIdx.x % 32,
+      p = *pos;
+  float x[heads][4], a[heads][4] = {}, m[heads], z[heads] = {};
+  for (int t = 0; t < heads; t++) {
+    m[t] = -INFINITY;
     for (int j = 0; j < 4; j++)
-      s += x[j] * float(k[32 * j]);
-    s = warp_sum(s) * 0.08838834764831845f;
-    float next = fmaxf(m, s), old = __expf(m - next), w = __expf(s - next);
-    z = z * old + w;
-    m = next;
-    for (int j = 0; j < 4; j++)
-      a[j] = a[j] * old + w * float(k[cap * 512 + 32 * j]);
+      x[t][j] = q[(h + t) * 128 + l + 32 * j];
   }
-  {
-    float *r = parts + (h * splits + blockIdx.z) * 130;
+  int first = local ? max(0, p - 255) : 0;
+  for (int i = first + int(blockIdx.y); i <= p; i += splits) {
+    const B *k = kv + (local ? i % cap : i) * 512 + h / 4 * 128 + l;
+    float key[4], value[4];
+    for (int j = 0; j < 4; j++) {
+      key[j] = float(k[32 * j]);
+      value[j] = float(k[cap * 512 + 32 * j]);
+    }
+#pragma unroll
+    for (int t = 0; t < heads; t++) {
+      float s = 0;
+      for (int j = 0; j < 4; j++)
+        s += x[t][j] * key[j];
+      s = warp_sum(s) * 0.08838834764831845f;
+      float next = fmaxf(m[t], s), old = __expf(m[t] - next),
+            w = __expf(s - next);
+      z[t] = z[t] * old + w;
+      m[t] = next;
+      for (int j = 0; j < 4; j++)
+        a[t][j] = a[t][j] * old + w * value[j];
+    }
+  }
+  for (int t = 0; t < heads; t++) {
+    float *r = parts + ((h + t) * splits + blockIdx.y) * 130;
     if (!l) {
-      r[128] = m;
-      r[129] = z;
+      r[128] = m[t];
+      r[129] = z[t];
     }
     for (int j = 0; j < 4; j++)
-      r[l + 32 * j] = a[j];
+      r[l + 32 * j] = a[t][j];
   }
 }
 __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
@@ -439,7 +453,11 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
     return;
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
-  attend<<<dim3(4, 1, splits), 128, 0, stream>>>(q, kv, parts, pos, cap, local,
-                                                 splits);
+  if (!local && cap >= 4096)
+    attend<4><<<dim3(1, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
+                                                   false, splits);
+  else
+    attend<1><<<dim3(4, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
+                                                   local, splits);
   merge<<<16, 256, 0, stream>>>(parts, g, y, splits);
 }
