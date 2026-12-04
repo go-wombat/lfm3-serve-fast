@@ -205,7 +205,12 @@ def main():
     parser.add_argument(
         "--draft-example", help="Optional sample output used only for proposing tokens"
     )
+    parser.add_argument(
+        "--rust-decode", action="store_true", help="Replay greedy CUDA graphs in Rust"
+    )
     args = parser.parse_args()
+    if args.rust_decode and (args.backend != "graph" or args.draft_tokens):
+        parser.error("--rust-decode requires greedy graph mode")
     if args.draft_example and not args.draft_tokens:
         parser.error("--draft-example requires --draft-tokens")
     if args.draft_tokens and (
@@ -268,6 +273,10 @@ def main():
         if args.backend == "graph":
             runner.capture(short_limit=min(args.short_graph, capacity))
         run = runner.generate
+        if args.rust_decode:
+            from rust_decode import RustDecode
+
+            run = partial(run, decoder=RustDecode())
         if args.draft_tokens:
             from suffix import SuffixVerifier
 

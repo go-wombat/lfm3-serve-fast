@@ -1,5 +1,7 @@
 # lfm3-serve-fast
 
+See the [Rust decode experiment](rust/README.md) for build instructions and paired single-request timings.
+
 Single-GPU greedy inference for LiquidAI LFM3-1.7B in QAD-Q4_0 or NVFP4. Tested on an RTX PRO 2000 Blackwell with 16 GB. The runtime uses PyTorch, FlashInfer CUTLASS and the checkpoint's Python model definitions. It runs independently of SGLang.
 
 For two concurrent chat requests, streaming and function calls on RTX PRO 2000 Blackwell, see [the optional chat server](CHAT.md).

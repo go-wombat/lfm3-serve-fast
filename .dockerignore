@@ -2,3 +2,12 @@
 !engine.py
 !fast.py
 !qad.py
+!suffix.py
+!chat.py
+!two_slot.py
+!short_prefill.py
+!rust/
+!rust/build.sh
+!rust/decode.rs
+!rust_decode.py
+!rust_bench.py

@@ -13,4 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-dev && 
 WORKDIR /app
 RUN pip install --no-cache-dir gguf==0.19.0
 COPY engine.py fast.py qad.py suffix.py chat.py two_slot.py short_prefill.py ./
+COPY rust/ ./rust/
+COPY rust_decode.py rust_bench.py ./
+ARG RUST_DECODE=0
+RUN if [ "$RUST_DECODE" = 1 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends rustc && \
+        sh rust/build.sh && apt-get purge -y --auto-remove rustc && \
+        rm -rf /var/lib/apt/lists/*; \
+    fi
 ENTRYPOINT ["python", "-u", "engine.py", "/weights"]

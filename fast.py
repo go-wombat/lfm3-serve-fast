@@ -541,7 +541,7 @@ class Runner:
 
     @torch.inference_mode()
     def generate(
-        self, prompt, output_tokens, chunk_size, stop_ids=(), *, verifier=None
+        self, prompt, output_tokens, chunk_size, stop_ids=(), *, verifier=None, decoder=None
     ):
         if (
             prompt.shape[0] != 1
@@ -555,6 +555,8 @@ class Runner:
             verifier.runner is not self or self.short_graph is not None
         ):
             raise ValueError("Use the verifier with its original full-graph runner")
+        if decoder is not None and (verifier is not None or self.graph is None):
+            raise ValueError("Native decode requires a greedy CUDA graph")
         start = perf_counter()
         self.prefill(prompt, chunk_size)
         first = self.token.item()
@@ -566,6 +568,10 @@ class Runner:
             else self.graph
         )
         ids = [first]
+        if decoder is not None:
+            if first not in stop_ids:
+                ids.extend(decoder(graph, self.token, output_tokens - 1, stop_ids))
+            return ids, first_time - start, perf_counter() - first_time
         history = None
         if verifier is not None:
             history = bytearray(array("I", prompt[0].tolist() + ids))
