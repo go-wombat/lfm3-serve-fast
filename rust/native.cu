@@ -121,6 +121,15 @@ extern "C" void residual_norm(B *x, const float *w, B *residual,
                               const float *next, int n) {
   norm_kernel<true, true><<<n, 256, 0, stream>>>(x, w, residual, next);
 }
+// One damped Euler step across the entire repeated block.
+__global__ void blend_kernel(B *x, const B *base, float scale) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float a = base[i];
+  x[i] = B(a + scale * (float(x[i]) - a));
+}
+extern "C" void blend(B *x, const B *base, float scale, int n) {
+  blend_kernel<<<n * 8, 256, 0, stream>>>(x, base, scale);
+}
 __device__ B q6(const U *row, int j) {
   const U *b = row + 210 * (j / 256);
   int k = j % 256, h = k / 128, g = k / 32 % 4, l = k % 32;

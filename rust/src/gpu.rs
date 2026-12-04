@@ -20,6 +20,7 @@ extern "C" {
     fn error_text(e: i32) -> *const c_char;
     fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
     fn residual_norm(x: P, w: P, residual: P, next: P, n: i32);
+    fn blend(x: P, base: P, scale: f32, n: i32);
     fn embed(w: P, ids: P, y: P, n: i32);
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
@@ -161,8 +162,20 @@ const CHUNK: usize = 1024;
 // Preserve the previous sliding window while writing the next prompt chunk.
 const RING: usize = CHUNK + 256;
 pub const LIMIT: usize = 131072;
+#[derive(Clone, Copy, PartialEq)]
+pub struct LayerLoop {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+    pub scale: f32,
+}
+
 #[derive(Default)]
 struct Cache {
+    // Each visit shares weights but owns its KV or convolution history.
+    order: Vec<usize>,
+    looping: Option<LayerLoop>,
+    base: Option<Buf>,
     prefix: Vec<u32>,
     saved: Vec<Buf>,
     graph: Option<Graph>,
@@ -231,20 +244,35 @@ impl Engine {
         })
     }
     // Allocate only between requests. Captured addresses stay valid until growth.
-    pub fn prepare(&mut self, length: usize) -> Result<()> {
+    fn prepare(&mut self, length: usize, looping: Option<LayerLoop>) -> Result<()> {
         if !(1..=LIMIT).contains(&length) {
             return Err("context exceeds 131072 tokens".into());
         }
         let capacity = length.next_multiple_of(CHUNK);
-        if self.cache.capacity < capacity
+        if self.cache.looping != looping
+            || self.cache.capacity < capacity
             || self.cache.capacity > 2 * capacity
             || self.cache.graph.is_none()
         {
             self.cache = Cache::default();
+            let mut order: Vec<_> = (0..self.layers.len()).collect();
+            if let Some(cfg) = looping {
+                order.splice(
+                    cfg.start..=cfg.end,
+                    (0..cfg.passes).flat_map(|_| cfg.start..=cfg.end),
+                );
+                if cfg.scale != 1.0 {
+                    self.cache.base = Some(Buf::new(CHUNK * 4096)?);
+                }
+            }
+            self.cache.looping = looping;
+            self.cache.order = order;
             let states = self
-                .layers
+                .cache
+                .order
                 .iter()
-                .map(|l| {
+                .map(|&i| {
+                    let l = &self.layers[i];
                     Buf::new(match l.op {
                         Op::Conv { .. } => 7 * 2048 * 2,
                         Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
@@ -267,7 +295,8 @@ impl Engine {
     // rings need a snapshot at the last complete, non-final prompt chunk.
     fn snapshot(&mut self, restore: bool) -> Result<()> {
         let mut index = 0;
-        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
+        for (&i, state) in self.cache.order.iter().zip(&self.cache.states) {
+            let layer = &self.layers[i];
             if matches!(layer.op, Op::Att { local: false, .. }) {
                 continue;
             }
@@ -288,17 +317,26 @@ impl Engine {
     unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         embed(self.vocab.0, self.ids.0, x, n);
-        for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
+        let order = &self.cache.order;
+        let mix = self.cache.looping.zip(self.cache.base.as_ref());
+        let mut normalized = false;
+        for (index, (&i, state)) in order.iter().zip(&self.cache.states).enumerate() {
+            let l = &self.layers[i];
+            if let Some((cfg, base)) = mix {
+                if i == cfg.start {
+                    check(copy_state(base.0, x, n as usize * 4096))?;
+                }
+            }
             // The final layer is a seven-tap convolution followed by token-local
             // operations. Only its last output and seven history rows survive.
-            let last = index + 1 == self.layers.len();
+            let last = index + 1 == order.len();
             let skip = if last { (n - 7).max(0) } else { 0 };
             let x = x.byte_add(skip as usize * 4096);
             let n = n - skip;
             let proj = |w: &Buf, input, out, k, rows| {
                 check(linear(w.0, input, out, work.scratch.0, n, k, rows))
             };
-            if index == 0 || skip > 0 {
+            if !normalized {
                 rms_norm(x, l.before.0, y, n, 0);
             }
             match &l.op {
@@ -356,10 +394,15 @@ impl Engine {
             silu(a, b, n);
             proj(&l.down, a, y, 7680, 2048)?;
             // The last convolution reads a trimmed slice at the start of y.
-            if last || (index + 2 == self.layers.len() && n > 7) {
-                rms_norm(y, l.post.0, x, n, 1);
+            let finish = mix.filter(|(cfg, _)| i == cfg.end);
+            normalized = !last && !(index + 2 == order.len() && n > 7) && finish.is_none();
+            if normalized {
+                residual_norm(y, l.post.0, x, self.layers[order[index + 1]].before.0, n);
             } else {
-                residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
+                rms_norm(y, l.post.0, x, n, 1);
+                if let Some((cfg, base)) = finish {
+                    blend(x, base.0, cfg.scale, n);
+                }
             }
         }
         if final_chunk {
@@ -389,12 +432,13 @@ impl Engine {
         &mut self,
         ids: &[u32],
         limit: usize,
+        looping: Option<LayerLoop>,
         mut emit: impl FnMut(u32) -> Result<bool>,
     ) -> Result<()> {
         if ids.is_empty() || limit == 0 || limit > LIMIT || ids.iter().any(|&i| i >= 128000) {
             return Err("invalid tokens or limit".into());
         }
-        self.prepare(ids.len() + limit - 1)?;
+        self.prepare(ids.len() + limit - 1, looping)?;
         let mut offset = self.cache.prefix.len();
         if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
             self.snapshot(true)?;
@@ -402,7 +446,8 @@ impl Engine {
         } else {
             offset = 0;
             self.cache.prefix.clear();
-            for (l, b) in self.layers.iter().zip(&self.cache.states) {
+            for (&i, b) in self.cache.order.iter().zip(&self.cache.states) {
+                let l = &self.layers[i];
                 if matches!(l.op, Op::Conv { .. }) {
                     b.zero()?
                 }

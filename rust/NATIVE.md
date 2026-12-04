@@ -15,6 +15,28 @@ Set CUDA_ARCH=sm_120 for a build without a visible GPU. Keep liblfm.so beside th
 
 The server supports /health, /v1/models and /v1/chat/completions with greedy decoding, streaming, thinking and function calls. One request runs at a time.
 
+## Layer looping
+
+Add `layer_loop` to the JSON body of `POST /v1/chat/completions` to repeat a block for one request.
+
+```json
+{
+  "model": "lfm3-1.7b",
+  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+  "layer_loop": {"start": 10, "end": 13, "passes": 2}
+}
+```
+
+Layers are zero-based and both endpoints are included. The example runs 0–9, 10–13 twice, then 14–23. Choose layers 0–22. The final convolution keeps its short history optimization. Omit the field or set it to `false` for ordinary inference.
+
+- `passes` counts total visits, defaults to 2 and accepts 2–8.
+- `scale` defaults to `1 / passes`. Each pass returns `input + scale * (output - input)`. Set it to 1 for a plain repeat.
+- Prompt and decode use the same order. Visits share GPU weights and keep independent KV and convolution state. Changing the setting clears the prefix cache and rebuilds the decode graph.
+
+On the first 40 GSM8K test questions, ordinary inference scored 25/40, two passes over layers 10–13 scored 25/40 at scale 0.5 and 21/40 at scale 1. We appended “Show brief calculations. End with the final number after ####.” and scored the last number after the marker within 192 generated tokens. At 1K input, decode ran at 244, 211 and 212 tokens/s respectively. Short-request VRAM was 1,414, 1,424 and 1,420 MiB.
+
+See [Inner Loop Inference](https://arxiv.org/abs/2602.14759) and [Training-Free Looped Transformers](https://arxiv.org/abs/2605.23872).
+
 ## Memory
 
 All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. Larger chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in VRAM.
