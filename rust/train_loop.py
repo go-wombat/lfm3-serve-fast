@@ -12,7 +12,14 @@ parser.add_argument(
     action="store_true",
     help="Train rank 64 with Orca-Math and the frozen single-pass teacher",
 )
-distill = parser.parse_args().distill
+parser.add_argument(
+    "--hidden",
+    action="store_true",
+    help="Distill hidden states and learn a scalar loop input mix",
+)
+args = parser.parse_args()
+hidden = args.hidden
+distill = args.distill or hidden
 rank = 64 if distill else 16
 torch.manual_seed(42)
 rng = random.Random(42)
@@ -93,7 +100,12 @@ def pair(name, k):
     params[name + ".b"] = torch.nn.Parameter(torch.zeros(2048, rank, device="cuda"))
 
 
-pair("bridge", 2048)
+if hidden:
+    mix_logit = torch.nn.Parameter(
+        torch.tensor(-1.38629436, device="cuda")
+    )  # Start at 20% block input.
+else:
+    pair("bridge", 2048)
 for i in range(8, 12):
     pair(f"{i}.op", 2048)
     pair(f"{i}.ff", 7680)
@@ -129,7 +141,10 @@ def forward(ids, loop=True):
         if visit == 8:
             anchor = x
         if loop and visit == 12:
-            x = x + delta(anchor - x, "bridge")
+            if hidden:
+                x = torch.lerp(x.float(), anchor.float(), mix_logit.sigmoid()).to(bf)
+            else:
+                x = x + delta(anchor - x, "bridge")
         second = loop and 12 <= visit < 16
         scale = 0.5 if loop and 8 <= i < 12 else 1.0
 
@@ -178,7 +193,9 @@ def forward(ids, loop=True):
         if second:
             out = out + delta(z, f"{i}.ff")
         x = x + norm(out, get("post_ffw_norm")) * scale
-    return norm(x, w["output_norm"])
+        if i == 11:
+            block = x
+    return norm(x, w["output_norm"]), block
 
 
 def loss(batch):
@@ -188,7 +205,7 @@ def loss(batch):
         [[start <= j < len(ids) for j in range(1, n)] for ids, start in batch],
         device="cuda",
     )
-    h = forward(x[:, :-1])
+    h, block = forward(x[:, :-1])
     vocab = w["token_embd"]
     ce = F.cross_entropy(F.linear(h[mask], vocab).float(), x[:, 1:][mask])
     if not distill:
@@ -210,12 +227,26 @@ def loss(batch):
         return F.linear(hidden.flatten(0, 1)[positions], vocab).float()
 
     with torch.no_grad():
-        teacher = logits(forward(x[:, :-1], loop=False)).softmax(-1)
+        target, target_block = forward(x[:, :-1], loop=False)
+        teacher = logits(target).softmax(-1)
     kl = F.kl_div(logits(h).log_softmax(-1), teacher, reduction="batchmean")
-    return kl + 0.15 * ce
+    objective = kl + 0.15 * ce
+    if hidden:
+        # Compare directions at the block boundary and before the vocabulary head.
+        def unit(t):
+            return F.normalize(t.flatten(0, 1)[positions].float(), dim=-1)
+
+        for student, reference in ((block, target_block), (h, target)):
+            objective = (
+                objective
+                + 0.5 * (unit(student) - unit(reference)).square().sum(-1).mean()
+            )
+    return objective
 
 
 opt = torch.optim.AdamW(params.values(), fused=True)
+if hidden:
+    opt.add_param_group({"params": [mix_logit], "weight_decay": 0.0})
 best = float("inf")
 start = time.time()
 steps = 3000 if distill else 320
@@ -227,11 +258,15 @@ for step in range(steps + 1):
             * min(step / 16, 1)
             * (0.55 + 0.45 * math.cos(math.pi * step / steps))
         )
+        if hidden:
+            opt.param_groups[1]["lr"] = 50 * opt.param_groups[0]["lr"]
         pool = arc if step % 8 == 0 else orca if distill and step % 2 else gsm
         l = loss(rng.sample(pool, 2 if distill else 4))
         l.backward()
         torch.nn.utils.clip_grad_norm_(
-            list(params.values()), 1.0, error_if_nonfinite=True
+            list(params.values()) + ([mix_logit] if hidden else []),
+            1.0,
+            error_if_nonfinite=True,
         )
         opt.step()
         if step % 10 == 0:
@@ -249,7 +284,15 @@ for step in range(steps + 1):
             "peak MiB",
             torch.cuda.max_memory_allocated() // 2**20,
         )
-        if distill and step in (320, steps):
+        meta = {
+            "step": str(step),
+            "model": "LFM3-1.7B-QAD-Q4_0",
+            "loop": "8-11 x2 scale 0.5",
+        }
+        if hidden:
+            meta["input_mix"] = str(mix_logit.sigmoid().item())
+            print("input_mix", meta["input_mix"])
+        if distill and not hidden and step in (320, steps):
             save_file(
                 {k: v.detach().to(bf).cpu() for k, v in params.items()},
                 f"loop-{step}.safetensors",
@@ -259,10 +302,10 @@ for step in range(steps + 1):
             best = score
             save_file(
                 {k: v.detach().to(bf).cpu() for k, v in params.items()},
-                "distilled.safetensors" if distill else "loop.safetensors",
-                metadata={
-                    "step": str(step),
-                    "model": "LFM3-1.7B-QAD-Q4_0",
-                    "loop": "8-11 x2 scale 0.5",
-                },
+                "hidden.safetensors"
+                if hidden
+                else "distilled.safetensors"
+                if distill
+                else "loop.safetensors",
+                metadata=meta,
             )

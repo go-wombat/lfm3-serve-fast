@@ -615,3 +615,12 @@ extern "C" void adapt(const B *x, const B *sub, B *out, const B *a,
     adapter_up<16><<<n * 8, 256, 0, stream>>>(tmp, b, out);
   }
 }
+
+__global__ void mix_kernel(B *x, const B *anchor, float weight) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float v = float(x[i]);
+  x[i] = B(fmaf(weight, float(anchor[i]) - v, v));
+}
+extern "C" void mix_input(B *x, const B *anchor, float weight, int n) {
+  mix_kernel<<<n * 8, 256, 0, stream>>>(x, anchor, weight);
+}

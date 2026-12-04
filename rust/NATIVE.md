@@ -87,6 +87,16 @@ Step 3,000 had the lowest validation loss (0.222, down from 0.251 at step 320). 
 
 Step 320 scored 34/40 on the first set. On fresh questions the final adapter fixed ten errors and lost fourteen correct answers. Both runs used greedy decoding, a 512-token cap and the final number after `####` for GSM8K. Keep the single pass as default.
 
+### Hidden-state distillation
+
+Run `python train_loop.py --hidden` with the same data as `--distill`. Load the best validation checkpoint with `--loop-adapter /native/hidden.safetensors`.
+
+The second pass starts from a learned mix of the block input and its first output. One scalar replaces the low-rank bridge. The eight rank-64 projection adapters remain. Training also matches the single-pass teacher after layer 11 and at the vocabulary head, using squared distance between unit vectors. This adapts the input mixing idea from [Closing the Loop](https://arxiv.org/abs/2610.00673) to a four-layer block.
+
+At step 3,000 the learned mix was 69.4% block input and 30.6% first output. On the same tests as above, the adapter scored 77/100 on GSM8K, 86/100 on ARC Easy and 69/100 on ARC Challenge. It fixed six baseline math errors and introduced nine. Mean answer time was 813 ms and 1K decode reached 202 tok/s. Keep the single pass.
+
+
+
 
 
 

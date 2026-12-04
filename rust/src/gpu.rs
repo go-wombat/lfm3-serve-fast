@@ -350,7 +350,7 @@ impl Engine {
                     check(copy_state(ad.anchor.0, x, n as usize * 4096))?;
                 }
                 if index == 12 {
-                    ad.bridge.add(ad.anchor.0, x, x, ad.tmp.0, n);
+                    ad.reenter(x, n);
                 }
                 index
                     .checked_sub(12)

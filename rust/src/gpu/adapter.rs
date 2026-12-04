@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::Value;
 extern "C" {
+    fn mix_input(x: P, anchor: P, weight: f32, n: i32);
     fn adapt(x: P, sub: P, out: P, a: P, b: P, tmp: P, n: i32, k: i32, rank: i32);
 }
 pub(super) struct Pair {
@@ -14,13 +15,23 @@ impl Pair {
         adapt(x, sub, out, self.a.0, self.b.0, tmp, n, self.k, self.rank)
     }
 }
+enum Bridge {
+    Projection(Pair),
+    Mix(f32),
+}
 pub(super) struct Adapter {
     pub anchor: Buf,
     pub tmp: Buf,
-    pub bridge: Pair,
+    bridge: Bridge,
     pub layers: Vec<(Pair, Pair)>,
 }
 impl Adapter {
+    pub(super) unsafe fn reenter(&self, x: P, n: i32) {
+        match &self.bridge {
+            Bridge::Projection(p) => p.add(self.anchor.0, x, x, self.tmp.0, n),
+            Bridge::Mix(weight) => mix_input(x, self.anchor.0, *weight, n),
+        }
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let len = u64::from_le_bytes(bytes.get(..8).ok_or("missing adapter header")?.try_into()?)
@@ -29,7 +40,7 @@ impl Adapter {
             .split_at_checked(len)
             .ok_or("invalid adapter header length")?;
         let header: Value = serde_json::from_slice(header)?;
-        let rank = match header["bridge.a"]["shape"][0].as_u64() {
+        let rank = match header["8.op.a"]["shape"][0].as_u64() {
             Some(r @ (16 | 64)) => r as usize,
             _ => return Err("expected a rank-16 or rank-64 loop adapter".into()),
         };
@@ -65,7 +76,16 @@ impl Adapter {
         Ok(Self {
             anchor: Buf::new(CHUNK * 4096)?,
             tmp: Buf::new(CHUNK * rank * 2)?,
-            bridge: pair("bridge", 2048)?,
+            bridge: match header["__metadata__"].get("input_mix") {
+                Some(value) => {
+                    let weight = value.as_str().ok_or("invalid input_mix")?.parse::<f32>()?;
+                    if !(0.0..=1.0).contains(&weight) {
+                        return Err("input_mix must be in [0,1]".into());
+                    }
+                    Bridge::Mix(weight)
+                }
+                None => Bridge::Projection(pair("bridge", 2048)?),
+            },
             layers,
         })
     }
