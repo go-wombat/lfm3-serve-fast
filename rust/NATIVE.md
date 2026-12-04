@@ -33,15 +33,18 @@ For Docker Compose with the executable and positional arguments in `entrypoint`,
 LFM3_ARGS=--layer-loop docker compose up -d lfm3
 ```
 
-On our QAD Q4 build the preset improved math and lost ground on ARC. The published vaultpls scores use LFM3-Base.
+All loops below use two passes at scale 0.5 on our QAD Q4 build. The published vaultpls scores use LFM3-Base.
 
-| Local test | Default | Loop 8–11 |
-|---|---:|---:|
-| GSM8K | 25/40 | 28/40 |
-| ARC-Easy | 84/100 | 79/100 |
-| ARC-Challenge | 60/100 | 57/100 |
+| Local test | Default | Loop 8–11 | Loop 8–9 | Loop 10–11 |
+|---|---:|---:|---:|---:|
+| GSM8K | 25/40 | 28/40 | 25/40 | 25/40 |
+| ARC-Easy | 84/100 | 79/100 | 79/100 | 81/100 |
+| ARC-Challenge | 60/100 | 57/100 | 53/100 | 61/100 |
+| Decode at 1K, tok/s | 246 | 215 | 232 | 229 |
 
-GSM8K uses the first 40 test questions, a 192-token limit and the final number after `####`. ARC uses the first five training examples and first 100 test questions per split. We scored the leading answer label in a 32-token chat completion. Missing labels counted as incorrect.
+The GSM8K row uses the first 40 test questions, a 192-token limit and the final number after `####`. ARC uses the first five training examples and first 100 test questions per split. We scored the leading answer label in a 32-token chat completion. Missing labels counted as incorrect.
+
+On the next 40 GSM8K questions with a 512-token limit, default inference scored 36/40 and averaged 692 ms per answer. The 8–11 preset scored 33/40 and averaged 809 ms. It fixed one answer and lost four. We keep looping off by default.
 
 ## Memory
 
