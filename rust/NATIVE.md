@@ -66,6 +66,29 @@ To reproduce, run `python train_loop.py` with CUDA PyTorch, gguf, tokenizers and
 
 Training freezes the dequantized base and writes the best validation checkpoint to `loop.safetensors`. Step 160 of 320 won on 32 held-out math and 16 science training examples. Peak allocated training memory was 5,330 MiB.
 
+### Longer run with distillation
+
+Run `python train_loop.py --distill` with the same inputs plus `orca.jsonl`. The engine reads the rank from the adapter file. Use `--loop-adapter /native/distilled.safetensors` for the checkpoint selected on validation loss.
+
+The rank-64 run uses 3,000 AdamW steps, two examples per step and a peak learning rate of 0.00008. Half the batches use GPT-4 Turbo solutions from [Orca-Math](https://arxiv.org/abs/2402.14830), three eighths use GSM8K and one eighth use ARC. The frozen single-pass model supplies next-token probabilities. The objective adds 0.15 times answer cross-entropy to forward KL divergence on sampled prompt and answer positions.
+
+To prepare `orca.jsonl`, take the first 40,000 [Orca-Math rows](https://huggingface.co/datasets/microsoft/orca-math-word-problems-200k/tree/29255d1770cc4eac66e5e7fa378cba542c026350/data) in file order. Keep the first occurrence of each question and exclude questions found in GSM8K train or test. Compare lowercase questions with Python `re.sub(r"\W", "", question.lower())`. Write the original question and answer as JSON lines. The trainer keeps 12,495 examples that fit 256 tokens.
+
+Step 3,000 had the lowest validation loss (0.222, down from 0.251 at step 320). The run took 423 seconds and peaked at 4,652 MiB of allocated training memory.
+
+| Test | Default | Rank 64 at step 3,000 |
+|---|---:|---:|
+| GSM8K rows 40–79 | 36/40 | 37/40 |
+| Fresh GSM8K rows 900–999 | 80/100 | 76/100 |
+| Mean time per fresh answer | 759 ms | 827 ms |
+| ARC Easy, repeated labels accepted | 85/100 | 86/100 |
+| ARC Challenge, repeated labels accepted | 71/100 | 66/100 |
+| Decode at 1K | 247 tok/s | 202 tok/s |
+
+Step 320 scored 34/40 on the first set. On fresh questions the final adapter fixed ten errors and lost fourteen correct answers. Both runs used greedy decoding, a 512-token cap and the final number after `####` for GSM8K. Keep the single pass as default.
+
+
+
 
 ## Memory
 

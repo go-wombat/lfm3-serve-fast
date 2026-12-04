@@ -1,11 +1,19 @@
-"""Train a rank-16 second pass on the frozen LFM3 QAD GGUF."""
+"""Train a low-rank second pass on the frozen LFM3 QAD GGUF."""
 
-import json, random, re, math, time
+import argparse, json, random, re, math, time
 import gguf, torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 from safetensors.torch import save_file
 
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "--distill",
+    action="store_true",
+    help="Train rank 64 with Orca-Math and the frozen single-pass teacher",
+)
+distill = parser.parse_args().distill
+rank = 64 if distill else 16
 torch.manual_seed(42)
 rng = random.Random(42)
 bf = torch.bfloat16
@@ -56,7 +64,14 @@ rng.shuffle(gsm)
 rng.shuffle(arc)
 valid = gsm[:32] + arc[:16]
 gsm, arc = gsm[32:], arc[16:]
-print("train", len(gsm), len(arc))
+orca = []
+if distill:
+    for line in open("orca.jsonl"):
+        row = json.loads(line)
+        e = example(row["question"], row["answer"])
+        if len(e[0]) <= 256:
+            orca.append(e)
+print("train", len(gsm), len(arc), len(orca))
 w = {}
 for t in gguf.GGUFReader("/models/model.gguf").tensors:
     shape = tuple(map(int, t.shape[::-1]))
@@ -73,9 +88,9 @@ params = {}
 
 def pair(name, k):
     params[name + ".a"] = torch.nn.Parameter(
-        torch.randn(16, k, device="cuda") / math.sqrt(k)
+        torch.randn(rank, k, device="cuda") / math.sqrt(k)
     )
-    params[name + ".b"] = torch.nn.Parameter(torch.zeros(2048, 16, device="cuda"))
+    params[name + ".b"] = torch.nn.Parameter(torch.zeros(2048, rank, device="cuda"))
 
 
 pair("bridge", 2048)
@@ -108,15 +123,15 @@ def rotate(x, local):
     return torch.cat((a * c - b * s, b * c + a * s), -1).to(bf)
 
 
-def forward(ids):
+def forward(ids, loop=True):
     x = F.embedding(ids, w["token_embd"])
-    for visit, i in enumerate([*range(12), *range(8, 24)]):
+    for visit, i in enumerate([*range(12), *range(8, 24)] if loop else range(24)):
         if visit == 8:
             anchor = x
-        if visit == 12:
+        if loop and visit == 12:
             x = x + delta(anchor - x, "bridge")
-        second = 12 <= visit < 16
-        scale = 0.5 if 8 <= i < 12 else 1.0
+        second = loop and 12 <= visit < 16
+        scale = 0.5 if loop and 8 <= i < 12 else 1.0
 
         def get(k):
             return w[f"blk.{i}.{k}"]
@@ -173,24 +188,47 @@ def loss(batch):
         [[start <= j < len(ids) for j in range(1, n)] for ids, start in batch],
         device="cuda",
     )
-    h = forward(x[:, :-1])[mask]
-    return F.cross_entropy(F.linear(h, w["token_embd"]).float(), x[:, 1:][mask])
+    h = forward(x[:, :-1])
+    vocab = w["token_embd"]
+    ce = F.cross_entropy(F.linear(h[mask], vocab).float(), x[:, 1:][mask])
+    if not distill:
+        return ce
+    # Sample across prompt and response to bound the full-vocabulary loss.
+    positions = torch.cat(
+        [
+            torch.arange(
+                i * (n - 1),
+                i * (n - 1) + len(ids) - 1,
+                max(1, len(ids) // 32),
+                device="cuda",
+            )
+            for i, (ids, _) in enumerate(batch)
+        ]
+    )
+
+    def logits(hidden):
+        return F.linear(hidden.flatten(0, 1)[positions], vocab).float()
+
+    with torch.no_grad():
+        teacher = logits(forward(x[:, :-1], loop=False)).softmax(-1)
+    kl = F.kl_div(logits(h).log_softmax(-1), teacher, reduction="batchmean")
+    return kl + 0.15 * ce
 
 
 opt = torch.optim.AdamW(params.values(), fused=True)
 best = float("inf")
 start = time.time()
-steps = 320
+steps = 3000 if distill else 320
 for step in range(steps + 1):
     if step:
         opt.zero_grad(set_to_none=True)
         opt.param_groups[0]["lr"] = (
-            0.00035
+            (0.00008 if distill else 0.00035)
             * min(step / 16, 1)
             * (0.55 + 0.45 * math.cos(math.pi * step / steps))
         )
-        pool = arc if step % 8 == 0 else gsm
-        l = loss(rng.sample(pool, 4))
+        pool = arc if step % 8 == 0 else orca if distill and step % 2 else gsm
+        l = loss(rng.sample(pool, 2 if distill else 4))
         l.backward()
         torch.nn.utils.clip_grad_norm_(
             list(params.values()), 1.0, error_if_nonfinite=True
@@ -198,7 +236,7 @@ for step in range(steps + 1):
         opt.step()
         if step % 10 == 0:
             print(step, round(l.item(), 4), round(time.time() - start, 1))
-    if step % 40 == 0:
+    if step % (250 if distill else 40) == 0 or step == 320:
         with torch.no_grad():
             scores = [loss(valid[j : j + 4]).item() for j in range(0, 48, 4)]
         score = sum(scores) / len(scores)
@@ -211,11 +249,17 @@ for step in range(steps + 1):
             "peak MiB",
             torch.cuda.max_memory_allocated() // 2**20,
         )
+        if distill and step in (320, steps):
+            save_file(
+                {k: v.detach().to(bf).cpu() for k, v in params.items()},
+                f"loop-{step}.safetensors",
+                metadata={"step": str(step)},
+            )
         if score < best:
             best = score
             save_file(
                 {k: v.detach().to(bf).cpu() for k, v in params.items()},
-                "loop.safetensors",
+                "distilled.safetensors" if distill else "loop.safetensors",
                 metadata={
                     "step": str(step),
                     "model": "LFM3-1.7B-QAD-Q4_0",

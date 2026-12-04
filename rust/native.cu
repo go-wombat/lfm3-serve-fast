@@ -583,9 +583,10 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   merge<<<16, 256, 0, stream>>>(parts, g, y, splits);
 }
 
-// Rank-16 residual adapters. Only the bridge uses a difference as input.
+// Only the bridge uses a difference as input.
+template <int Rank>
 __global__ void adapter_down(const B *x, const B *sub, const B *a, B *tmp, int k) {
-  int row = blockIdx.x / 16, r = blockIdx.x % 16;
+  int row = blockIdx.x / Rank, r = blockIdx.x % Rank;
   float acc = 0;
   for (int j = threadIdx.x; j < k; j += blockDim.x) {
     int i = row * k + j;
@@ -595,16 +596,22 @@ __global__ void adapter_down(const B *x, const B *sub, const B *a, B *tmp, int k
   acc = sum(acc);
   if (!threadIdx.x) tmp[blockIdx.x] = B(acc);
 }
+template <int Rank>
 __global__ void adapter_up(const B *tmp, const B *b, B *out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   float acc = 0;
 #pragma unroll
-  for (int j = 0; j < 16; ++j)
-    acc += float(tmp[i / 2048 * 16 + j]) * float(b[i % 2048 * 16 + j]);
+  for (int j = 0; j < Rank; ++j)
+    acc += float(tmp[i / 2048 * Rank + j]) * float(b[i % 2048 * Rank + j]);
   out[i] = out[i] + B(acc);
 }
 extern "C" void adapt(const B *x, const B *sub, B *out, const B *a,
-                      const B *b, B *tmp, int n, int k) {
-  adapter_down<<<n * 16, 256, 0, stream>>>(x, sub, a, tmp, k);
-  adapter_up<<<n * 8, 256, 0, stream>>>(tmp, b, out);
+                      const B *b, B *tmp, int n, int k, int rank) {
+  if (rank == 64) {
+    adapter_down<64><<<n * 64, 256, 0, stream>>>(x, sub, a, tmp, k);
+    adapter_up<64><<<n * 8, 256, 0, stream>>>(tmp, b, out);
+  } else {
+    adapter_down<16><<<n * 16, 256, 0, stream>>>(x, sub, a, tmp, k);
+    adapter_up<16><<<n * 8, 256, 0, stream>>>(tmp, b, out);
+  }
 }

@@ -1,16 +1,17 @@
 use super::*;
 use serde_json::Value;
 extern "C" {
-    fn adapt(x: P, sub: P, out: P, a: P, b: P, tmp: P, n: i32, k: i32);
+    fn adapt(x: P, sub: P, out: P, a: P, b: P, tmp: P, n: i32, k: i32, rank: i32);
 }
 pub(super) struct Pair {
     a: Buf,
     b: Buf,
     k: i32,
+    rank: i32,
 }
 impl Pair {
     pub(super) unsafe fn add(&self, x: P, sub: P, out: P, tmp: P, n: i32) {
-        adapt(x, sub, out, self.a.0, self.b.0, tmp, n, self.k)
+        adapt(x, sub, out, self.a.0, self.b.0, tmp, n, self.k, self.rank)
     }
 }
 pub(super) struct Adapter {
@@ -28,6 +29,10 @@ impl Adapter {
             .split_at_checked(len)
             .ok_or("invalid adapter header length")?;
         let header: Value = serde_json::from_slice(header)?;
+        let rank = match header["bridge.a"]["shape"][0].as_u64() {
+            Some(r @ (16 | 64)) => r as usize,
+            _ => return Err("expected a rank-16 or rank-64 loop adapter".into()),
+        };
         let tensor = |name: String, rows: usize, cols: usize| -> Result<Buf> {
             let t = &header[&name];
             if t["dtype"] != "BF16" || t["shape"] != serde_json::json!([rows, cols]) {
@@ -44,9 +49,10 @@ impl Adapter {
         };
         let pair = |name: &str, k: usize| -> Result<Pair> {
             Ok(Pair {
-                a: tensor(format!("{name}.a"), 16, k)?,
-                b: tensor(format!("{name}.b"), 2048, 16)?,
+                a: tensor(format!("{name}.a"), rank, k)?,
+                b: tensor(format!("{name}.b"), 2048, rank)?,
                 k: k as i32,
+                rank: rank as i32,
             })
         };
         let mut layers = Vec::new();
@@ -58,7 +64,7 @@ impl Adapter {
         }
         Ok(Self {
             anchor: Buf::new(CHUNK * 4096)?,
-            tmp: Buf::new(CHUNK * 32)?,
+            tmp: Buf::new(CHUNK * rank * 2)?,
             bridge: pair("bridge", 2048)?,
             layers,
         })
