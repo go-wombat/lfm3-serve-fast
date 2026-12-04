@@ -48,13 +48,29 @@ On the next 40 GSM8K questions with a 512-token limit, default inference scored 
 
 ## Memory
 
-All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. Larger chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in VRAM.
+All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. At 33–96 tokens the large projections still read Q4 directly. Smaller projections use cuBLASLt. This cuts temporary projection storage from 30 to 8 MiB. Longer chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in VRAM.
 
 The cache grows in 1,024-token increments and shrinks when a request needs less than half its capacity. Matching prompt chunks reuse global KV rows and a snapshot of the sliding windows and convolution history.
 
 On RTX PRO 2000, a short request uses 1,414 MiB VRAM. At 131,007 input tokens plus 65 generated tokens, observed VRAM reached 3,034 MiB. The next short request returned to 1,414 MiB.
 
+At 64 input tokens, peak process VRAM fell from 1,446 to 1,424 MiB. Idle usage stayed at 1,414 MiB.
+
 ## Single request
+
+Median warm HTTP time for one output token on RTX PRO 2000, before and after extending direct Q4 prefill. All 26 comparison responses matched.
+
+| Input tokens | Before | After |
+|---:|---:|---:|
+| 32 | 10.62 ms | 10.43 ms |
+| 33 | 17.85 ms | 12.01 ms |
+| 48 | 18.21 ms | 14.00 ms |
+| 64 | 19.36 ms | 15.76 ms |
+| 65 | 23.40 ms | 18.27 ms |
+| 96 | 25.76 ms | 21.74 ms |
+| 97 | 21.43 ms | 21.54 ms |
+
+### Earlier decode measurements
 
 Both builds keep all weights on the GPU. The 30-token invoice measurement is median warm HTTP latency for one output token. Longer prompts use local streaming HTTP, repeated project notes and 65 generated tokens.
 

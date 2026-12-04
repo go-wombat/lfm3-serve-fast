@@ -297,15 +297,21 @@ __global__ void project(const U *__restrict__ w, const B *__restrict__ x,
   }
 }
 #include "prefill.cuh"
-// One warp projects 16 output rows for up to 32 prompt tokens. Unpack each
-// Q4 block directly into two BF16 MMA operands, without a dense weight copy.
-template <int k>
+template <int k, int tiles = 4, bool split = false>
 __global__ void short_prompt(const U *__restrict__ w, const B *__restrict__ x,
                              B *y, int n, int rows) {
+  // Each warp projects 16 rows for tiles * 8 tokens. Keep the extra
+  // address arithmetic out of the single-tile launch for short prompts.
+  if constexpr (split) {
+    int start = blockIdx.y * tiles * 8;
+    x += start * k;
+    y += start * rows;
+    n -= start;
+  }
   int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   int row = blockIdx.x * 16 + g;
   const half *scales = reinterpret_cast<const half *>(w + rows * k / 2);
-  float acc[4][4] = {};
+  float acc[tiles][4] = {};
 #pragma unroll 4
   for (int base = 0; base < k; base += 32) {
     unsigned low[4], high[4];
@@ -324,7 +330,7 @@ __global__ void short_prompt(const U *__restrict__ w, const B *__restrict__ x,
       }
     }
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < tiles; j++) {
       const unsigned *p = reinterpret_cast<const unsigned *>(
                               x + min(g + 8 * j, n - 1) * k + base) +
                           t;
@@ -332,18 +338,19 @@ __global__ void short_prompt(const U *__restrict__ w, const B *__restrict__ x,
       mma16816(acc[j], high, p[8], p[12]);
     }
   }
-  for (int j = 0; j < 4; j++)
+  for (int j = 0; j < tiles; j++)
     for (int i = 0; i < 4; i++) {
       int token = j * 8 + 2 * t + i % 2;
       if (token < n)
         y[token * rows + row + 8 * (i / 2)] = B(acc[j][i]);
     }
 }
-// Decode uses partial attention sums. Only larger prompts expand a Q4 matrix.
-constexpr int short_limit = 32;
+constexpr int short_limit = 32, direct_limit = 96;
 extern "C" size_t scratch_bytes(int n) {
-  return n <= short_limit ? 16 * 256 * 130 * sizeof(float)
-                          : 2048 * 7680 * sizeof(B);
+  if (n <= short_limit)
+    return 16 * 256 * 130 * sizeof(float);
+  // Only the smaller projections expand to BF16 for medium prompts.
+  return 2048 * (n <= direct_limit ? 2048 : 7680) * sizeof(B);
 }
 // For full prompt chunks, prefer the large zero-workspace tiles measured on
 // Blackwell. Only select algorithms offered by the installed cuBLASLt.
@@ -394,6 +401,14 @@ extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
       short_prompt<2048><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
     else
       short_prompt<7680><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
+  } else if (n <= direct_limit && k == 7680) {
+    dim3 grid(rows / 16, (n + 31) / 32);
+    short_prompt<7680, 4, true><<<grid, 32, 0, stream>>>(w, x, y, n, rows);
+  } else if (n <= direct_limit && rows > 2048) {
+    if (n <= 64)
+      short_prompt<2048, 8><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
+    else
+      short_prompt<2048, 12><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
   } else {
     if (k == 2048)
       project<true, 2048><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
