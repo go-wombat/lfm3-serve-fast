@@ -44,7 +44,7 @@ All loops below use two passes at scale 0.5 on our QAD Q4 build. The published v
 
 The GSM8K row uses the first 40 test questions, a 192-token limit and the final number after `####`. ARC uses the first five training examples and first 100 test questions per split. We scored the leading answer label in a 32-token chat completion. Missing labels counted as incorrect.
 
-On the next 40 GSM8K questions with a 512-token limit, default inference scored 36/40 and averaged 692 ms per answer. The 8–11 preset scored 33/40 and averaged 809 ms. It fixed one answer and lost four. We keep looping off by default.
+On the next 40 GSM8K questions with a 512-token limit, default inference scored 36/40 and averaged 692 ms per answer. The 8–11 preset scored 33/40 and averaged 809 ms. It fixed one answer and lost four. Raising the scale to 0.6 scored 35/40 at 726 ms. We keep looping off by default.
 
 ## Memory
 
