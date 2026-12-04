@@ -69,6 +69,7 @@ def example(q, answer, sys=""):
 
 
 gsm = []
+train_only = []
 for line in open(corrections or args.openmath or "gsm-train.jsonl"):
     r = json.loads(line)
     q = (
@@ -84,14 +85,21 @@ for line in open(corrections or args.openmath or "gsm-train.jsonl"):
             rejected = example(q, r["rejected"])
             if len(rejected[0]) <= max_length:
                 pair.append(rejected)
-        gsm.append(pair)
+        if r.get("train_only"):
+            train_only.append(pair)
+        else:
+            gsm.append(pair)
     else:
         gsm.append(e)
 arc = []
 if corrections or args.openmath:
     rng.shuffle(gsm)
     valid, gsm = gsm[:48], gsm[48:]
-    if len(gsm) < 2:
+    # Keep the original validation split when adding newly mined errors.
+    if train_only:
+        gsm.extend(train_only)
+        rng.shuffle(gsm)
+    if len(valid) != 48 or len(gsm) < 2:
         raise ValueError("Need at least 50 teacher examples within the token limit")
 else:
     for name in ["easy", "arc"]:

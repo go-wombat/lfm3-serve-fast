@@ -75,6 +75,22 @@ OpenRouter reported $1.0313 for 480 drafts and 129 retries. Of 453 accepted solu
 
 Both GSM8K sets used greedy decoding with a 512-token limit. The adapter fixed 14 errors and lost 16 correct answers. Keep it optional for shorter math responses.
 
+### More rejected drafts
+
+For a follow-up run, mark new correction rows with `"train_only": true`. The trainer adds these after selecting the original validation questions. Use the same `--corrections` command and keep the original rows in their original order.
+
+The base model missed 181 of 800 additional training questions. DeepSeek reviewed those drafts for $0.535. We added 160 checked pairs, bringing the training set to 565 examples with 243 rejected drafts. Step 1,130 won on validation.
+
+| Metric | Default | 83 pairs | 243 pairs |
+|---|---:|---:|---:|
+| GSM8K correct / 200 | 161 | 159 | 158 |
+| Mean math answer | 799 ms | 620 ms | 604 ms |
+| P95 math answer | 2,163 ms | 1,078 ms | 1,032 ms |
+| Decode at 1K | 247 tok/s | 232 tok/s | 228 tok/s |
+| ARC Easy / Challenge | 85 / 71 | 83 / 69 | 81 / 70 |
+
+The larger adapter training set fixed nine math errors from the previous run and introduced ten. Faster answers came from shorter outputs. Keep the original model as default.
+
 ## Layer looping
 
 Start the engine with `--layer-loop` to run layers 8–11 twice for every request. Omit the flag for ordinary inference. The HTTP API stays unchanged.
