@@ -15,6 +15,28 @@ Set CUDA_ARCH=sm_120 for a build without a visible GPU. Keep liblfm.so beside th
 
 The server supports /health, /v1/models and /v1/chat/completions with greedy decoding, streaming, thinking and function calls. One request runs at a time.
 
+## Single-pass LoRA
+
+Run `python train_loop.py --single` with the distillation inputs below. This trains rank-64 updates to the output and feed-forward down projections of layers 8–11. It uses the same teacher, hidden-state loss, batches and schedule as `--hidden`. All 24 layers run once.
+
+Load the selected checkpoint with `--adapter /native/single.safetensors` at startup. To bake it into a standalone Q4_0 file, run the following command and serve the output as a regular GGUF.
+
+```sh
+python merge_single.py /models/model.gguf single.safetensors merged.gguf
+```
+
+The exporter refits each affected block's scale and rounds its codes twice. It leaves the source file untouched.
+
+The best checkpoint was step 3,000. The run took 403 seconds. Each accuracy column below uses 100 questions. ARC accepts repeated labels such as BB. Decode uses a 1K prompt.
+
+| Mode | GSM8K | ARC Easy | ARC Challenge | Decode | Mean math answer |
+|---|---:|---:|---:|---:|---:|
+| Default | 80 | 85 | 71 | 247 tok/s | 759 ms |
+| Separate LoRA | 78 | 85 | 71 | 231 tok/s | 772 ms |
+| Merged Q4_0 | 81 | 85 | 71 | 240 tok/s | 792 ms |
+
+The merged model fixed five baseline math errors and lost four correct answers. Squared merge error was 0.948 times the squared update norm. Keep the default.
+
 ## Layer looping
 
 Start the engine with `--layer-loop` to run layers 8–11 twice for every request. Omit the flag for ordinary inference. The HTTP API stays unchanged.

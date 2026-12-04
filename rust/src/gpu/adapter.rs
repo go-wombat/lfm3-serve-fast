@@ -20,19 +20,27 @@ enum Bridge {
     Mix(f32),
 }
 pub(super) struct Adapter {
-    pub anchor: Buf,
+    bridge: Option<(Buf, Bridge)>,
     pub tmp: Buf,
-    bridge: Bridge,
     pub layers: Vec<(Pair, Pair)>,
 }
 impl Adapter {
-    pub(super) unsafe fn reenter(&self, x: P, n: i32) {
-        match &self.bridge {
-            Bridge::Projection(p) => p.add(self.anchor.0, x, x, self.tmp.0, n),
-            Bridge::Mix(weight) => mix_input(x, self.anchor.0, *weight, n),
+    pub(super) unsafe fn prepare(&self, index: usize, x: P, n: i32) -> Result<(usize, bool)> {
+        let Some((anchor, bridge)) = &self.bridge else {
+            return Ok((8, false));
+        };
+        if index == 8 {
+            check(copy_state(anchor.0, x, n as usize * 4096))?;
         }
+        if index == 12 {
+            match bridge {
+                Bridge::Projection(p) => p.add(anchor.0, x, x, self.tmp.0, n),
+                Bridge::Mix(weight) => mix_input(x, anchor.0, *weight, n),
+            }
+        }
+        Ok((12, index == 12))
     }
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, single: bool) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let len = u64::from_le_bytes(bytes.get(..8).ok_or("missing adapter header")?.try_into()?)
             as usize;
@@ -40,9 +48,15 @@ impl Adapter {
             .split_at_checked(len)
             .ok_or("invalid adapter header length")?;
         let header: Value = serde_json::from_slice(header)?;
+        if single != (header["__metadata__"]["loop"] == "none") {
+            return Err(
+                "use --adapter for single-pass weights and --loop-adapter for repeated layers"
+                    .into(),
+            );
+        }
         let rank = match header["8.op.a"]["shape"][0].as_u64() {
             Some(r @ (16 | 64)) => r as usize,
-            _ => return Err("expected a rank-16 or rank-64 loop adapter".into()),
+            _ => return Err("expected a rank-16 or rank-64 adapter".into()),
         };
         let tensor = |name: String, rows: usize, cols: usize| -> Result<Buf> {
             let t = &header[&name];
@@ -74,17 +88,24 @@ impl Adapter {
             ));
         }
         Ok(Self {
-            anchor: Buf::new(CHUNK * 4096)?,
             tmp: Buf::new(CHUNK * rank * 2)?,
-            bridge: match header["__metadata__"].get("input_mix") {
-                Some(value) => {
-                    let weight = value.as_str().ok_or("invalid input_mix")?.parse::<f32>()?;
-                    if !(0.0..=1.0).contains(&weight) {
-                        return Err("input_mix must be in [0,1]".into());
-                    }
-                    Bridge::Mix(weight)
-                }
-                None => Bridge::Projection(pair("bridge", 2048)?),
+            bridge: if single {
+                None
+            } else {
+                Some((
+                    Buf::new(CHUNK * 4096)?,
+                    match header["__metadata__"].get("input_mix") {
+                        Some(value) => {
+                            let weight =
+                                value.as_str().ok_or("invalid input_mix")?.parse::<f32>()?;
+                            if !(0.0..=1.0).contains(&weight) {
+                                return Err("input_mix must be in [0,1]".into());
+                            }
+                            Bridge::Mix(weight)
+                        }
+                        None => Bridge::Projection(pair("bridge", 2048)?),
+                    },
+                ))
             },
             layers,
         })

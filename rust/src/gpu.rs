@@ -244,10 +244,13 @@ impl Engine {
         }
         let adapter = looping
             .as_ref()
-            .and_then(|c| c.adapter.as_deref())
-            .map(adapter::Adapter::load)
+            .and_then(|c| {
+                c.adapter
+                    .as_deref()
+                    .map(|path| adapter::Adapter::load(path, c.passes == 1))
+            })
             .transpose()?;
-        if let Some(cfg) = looping {
+        if let Some(cfg) = looping.filter(|c| c.passes > 1) {
             // Each visit gets its own cache entry. Only the weights are shared.
             let block = layers[cfg.start..=cfg.end].to_vec();
             layers.splice(
@@ -345,22 +348,18 @@ impl Engine {
             let proj = |w: &Buf, input, out, k, rows| {
                 check(linear(w.0, input, out, work.scratch.0, n, k, rows))
             };
-            let extra = if let Some(ad) = &self.adapter {
-                if index == 8 {
-                    check(copy_state(ad.anchor.0, x, n as usize * 4096))?;
-                }
-                if index == 12 {
-                    ad.reenter(x, n);
-                }
-                index
-                    .checked_sub(12)
+            let (extra, changed) = if let Some(ad) = &self.adapter {
+                let (start, changed) = ad.prepare(index, x, n)?;
+                let pair = index
+                    .checked_sub(start)
                     .and_then(|i| ad.layers.get(i))
-                    .map(|pair| (pair, ad.tmp.0))
+                    .map(|pair| (pair, ad.tmp.0));
+                (pair, changed)
             } else {
-                None
+                (None, false)
             };
-            // The bridge changes x after the preceding fused normalization.
-            if index == 0 || skip > 0 || (index == 12 && extra.is_some()) {
+            // A bridge invalidates the preceding fused normalization.
+            if index == 0 || skip > 0 || changed {
                 rms_norm(x, l.before.0, y, n, 0);
             }
             match &l.op {

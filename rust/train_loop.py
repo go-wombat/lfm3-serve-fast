@@ -1,4 +1,4 @@
-"""Train a low-rank second pass on the frozen LFM3 QAD GGUF."""
+"""Train low-rank adapters on the frozen LFM3 QAD GGUF."""
 
 import argparse, json, random, re, math, time
 import gguf, torch
@@ -7,19 +7,29 @@ from tokenizers import Tokenizer
 from safetensors.torch import save_file
 
 parser = argparse.ArgumentParser()
-parser.add_argument(
+modes = parser.add_mutually_exclusive_group()
+modes.add_argument(
     "--distill",
     action="store_true",
     help="Train rank 64 with Orca-Math and the frozen single-pass teacher",
 )
-parser.add_argument(
+modes.add_argument(
     "--hidden",
     action="store_true",
     help="Distill hidden states and learn a scalar loop input mix",
 )
+modes.add_argument(
+    "--single",
+    action="store_true",
+    help="Train the same eight projections in one pass with hidden-state distillation",
+)
 args = parser.parse_args()
+single = args.single
 hidden = args.hidden
-distill = args.distill or hidden
+distill = args.distill or hidden or single
+output = (
+    "single" if single else "hidden" if hidden else "distilled" if distill else "loop"
+)
 rank = 64 if distill else 16
 torch.manual_seed(42)
 rng = random.Random(42)
@@ -104,7 +114,7 @@ if hidden:
     mix_logit = torch.nn.Parameter(
         torch.tensor(-1.38629436, device="cuda")
     )  # Start at 20% block input.
-else:
+elif not single:
     pair("bridge", 2048)
 for i in range(8, 12):
     pair(f"{i}.op", 2048)
@@ -135,7 +145,8 @@ def rotate(x, local):
     return torch.cat((a * c - b * s, b * c + a * s), -1).to(bf)
 
 
-def forward(ids, loop=True):
+def forward(ids, teacher=False):
+    loop = not (single or teacher)
     x = F.embedding(ids, w["token_embd"])
     for visit, i in enumerate([*range(12), *range(8, 24)] if loop else range(24)):
         if visit == 8:
@@ -145,7 +156,7 @@ def forward(ids, loop=True):
                 x = torch.lerp(x.float(), anchor.float(), mix_logit.sigmoid()).to(bf)
             else:
                 x = x + delta(anchor - x, "bridge")
-        second = loop and 12 <= visit < 16
+        adapt = not teacher and (8 <= visit < 12 if single else 12 <= visit < 16)
         scale = 0.5 if loop and 8 <= i < 12 else 1.0
 
         def get(k):
@@ -184,13 +195,13 @@ def forward(ids, loop=True):
                 groups=2048,
             ).transpose(1, 2)
             out = proj(z, "shortconv.out_proj")
-        if second:
+        if adapt:
             out = out + delta(z, f"{i}.op")
         x = x + norm(out, get("post_attention_norm")) * scale
         u = norm(x, get("ffn_norm"))
         z = F.silu(proj(u, "ffn_gate")) * proj(u, "ffn_up")
         out = proj(z, "ffn_down")
-        if second:
+        if adapt:
             out = out + delta(z, f"{i}.ff")
         x = x + norm(out, get("post_ffw_norm")) * scale
         if i == 11:
@@ -227,11 +238,11 @@ def loss(batch):
         return F.linear(hidden.flatten(0, 1)[positions], vocab).float()
 
     with torch.no_grad():
-        target, target_block = forward(x[:, :-1], loop=False)
+        target, target_block = forward(x[:, :-1], teacher=True)
         teacher = logits(target).softmax(-1)
     kl = F.kl_div(logits(h).log_softmax(-1), teacher, reduction="batchmean")
     objective = kl + 0.15 * ce
-    if hidden:
+    if hidden or single:
         # Compare directions at the block boundary and before the vocabulary head.
         def unit(t):
             return F.normalize(t.flatten(0, 1)[positions].float(), dim=-1)
@@ -287,12 +298,12 @@ for step in range(steps + 1):
         meta = {
             "step": str(step),
             "model": "LFM3-1.7B-QAD-Q4_0",
-            "loop": "8-11 x2 scale 0.5",
+            "loop": "none" if single else "8-11 x2 scale 0.5",
         }
         if hidden:
             meta["input_mix"] = str(mix_logit.sigmoid().item())
             print("input_mix", meta["input_mix"])
-        if distill and not hidden and step in (320, steps):
+        if args.distill and step in (320, steps):
             save_file(
                 {k: v.detach().to(bf).cpu() for k, v in params.items()},
                 f"loop-{step}.safetensors",
@@ -302,10 +313,6 @@ for step in range(steps + 1):
             best = score
             save_file(
                 {k: v.detach().to(bf).cpu() for k, v in params.items()},
-                "hidden.safetensors"
-                if hidden
-                else "distilled.safetensors"
-                if distill
-                else "loop.safetensors",
+                f"{output}.safetensors",
                 metadata=meta,
             )
