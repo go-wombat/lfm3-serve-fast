@@ -11,7 +11,7 @@ cp liblfm.so target/release/
 target/release/lfm3 /models/model.gguf /weights 127.0.0.1:8080
 ```
 
-Set CUDA_ARCH=sm_120 for a build without a visible GPU. Keep liblfm.so beside the executable and cuBLAS 13 on the library path. In Docker, bind to 0.0.0.0:8080 on the private network without publishing the port.
+Set CUDA_ARCH=sm_120 for a build without a visible GPU. Keep liblfm.so beside the executable and cuBLASLt 13 on the library path. In Docker, bind to 0.0.0.0:8080 on the private network without publishing the port.
 
 The server supports /health, /v1/models and /v1/chat/completions with greedy decoding, streaming, thinking and function calls. One request runs at a time.
 
@@ -21,20 +21,27 @@ All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Core
 
 The cache grows in 1,024-token increments and shrinks when a request needs less than half its capacity. Matching prompt chunks reuse global KV rows and a snapshot of the sliding windows and convolution history.
 
-On RTX PRO 2000, a short request uses 1,422 MiB VRAM and about 570 MiB host PSS. At 131,007 input tokens plus 65 generated tokens, observed VRAM peaked at 3,022 MiB and settled at 2,966 MiB. The previous Python server reserved two full windows and used 7,032 MiB VRAM.
+On RTX PRO 2000, a short request uses 1,414 MiB VRAM. At 131,007 input tokens plus 65 generated tokens, observed VRAM reached 3,012 MiB and settled at 2,960 MiB. The next short request returned to 1,414 MiB. Host PSS was 573 MiB after that run.
 
 ## Single request
 
-Local streaming HTTP, repeated project notes and 65 generated tokens. Both vocabulary placements use the same Q4 layers, INT2 ranking and BF16 cache.
+Both builds keep all weights on the GPU. The 30-token invoice measurement is median warm HTTP latency for one output token. Longer prompts use local streaming HTTP, repeated project notes and 65 generated tokens.
 
-| Input | GPU first output | GPU tok/s | RAM vocabulary tok/s |
+| Input | First output before | First output after | Decode tok/s |
 |---:|---:|---:|---:|
-| 1,024 | 113 ms | 215.2 | 214.3 |
-| 8,192 | 809 ms | 197.5 | 197.5 |
-| 32,768 | 3.69 s | 160.6 | 160.7 |
-| 131,007 | 22.12 s | 93.4 | — |
+| 30 | 13.51 ms | 10.77 ms | — |
+| 1,024 | 113.1 ms | 90.6 ms | 215 |
+| 8,192 | 809 ms | 626 ms | 196 |
+| 32,768 | 3.69 s | 2.95 s | 160 |
+| 131,007 | 22.12 s | 19.05 s | 94 |
 
-Moving the Q6 table from RAM to VRAM preserved all eight short answers and both long document answers. The 30-token invoice prompt took 13.51 ms for one output token, compared with 13.60 ms with the table in RAM.
+The 1K through 32K rows were measured before the final short-prompt kernel tuning. The 30-token and full-window rows use the deployed build.
+
+- Convolution runs in parallel over 16-token tiles. At 1,024 tokens the kernel took 16.3 µs versus 176.6 µs, with identical output and history.
+- Only seven positions reach the last convolution. Intermediate chunks skip the remaining projections in that layer.
+- For full 1,024-token chunks the server prefers 256×128 or 128×128 tiles among the zero-workspace algorithms offered by cuBLASLt.
+- Short prompts use a single warp per block and specialized Q4 loops for the two input widths. Transposing the MMA tile was slower.
+- All 18 responses matched the previous GPU-only build, including eight boundary cases and two long-document lookups.
 
 At global cache capacities of 4,096 tokens and above, one warp shares each KV row across four query heads. This raised 32K decode from 155.2 to 160.7 tokens/s with the RAM vocabulary. Short and sliding windows keep one head per warp. Alternate Q4 unpacking and unroll factors gave no meaningful gain. Grouping sibling projections saved less than 1%. Reading four KV rows ahead slowed 32K decode.
 

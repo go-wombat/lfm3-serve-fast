@@ -1,13 +1,16 @@
 // LFM3-1.7B QAD. Rust owns weights, buffers, graph lifetime and scheduling.
 #include <cstdio>
-#include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <map>
+#include <optional>
 using B = __nv_bfloat16;
 using U = unsigned char;
 static cudaStream_t stream;
-static cublasHandle_t blas;
+static cublasLtHandle_t blas;
+static cublasLtMatmulDescOpaque_t op;
 static cudaGraph_t graph;
 #define CHECK(x)                                                               \
   do {                                                                         \
@@ -17,7 +20,11 @@ static cudaGraph_t graph;
   } while (0)
 extern "C" int init() {
   CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  if (cublasCreate(&blas) || cublasSetStream(blas, stream))
+  auto transpose = CUBLAS_OP_T;
+  if (cublasLtCreate(&blas) ||
+      cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) ||
+      cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA,
+                                     &transpose, sizeof(transpose)))
     return -1;
   return 0;
 }
@@ -248,14 +255,14 @@ __global__ void project(const U *__restrict__ w, const B *__restrict__ x,
 #include "prefill.cuh"
 // One warp projects 16 output rows for up to 32 prompt tokens. Unpack each
 // Q4 block directly into two BF16 MMA operands, without a dense weight copy.
-__global__ void short_prompt(const U *w, const B *x, B *y, int n, int k,
-                             int rows) {
+template <int k>
+__global__ void short_prompt(const U *__restrict__ w, const B *__restrict__ x,
+                             B *y, int n, int rows) {
   int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-  int row = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + g;
-  if (row >= rows)
-    return;
+  int row = blockIdx.x * 16 + g;
   const half *scales = reinterpret_cast<const half *>(w + rows * k / 2);
   float acc[4][4] = {};
+#pragma unroll 4
   for (int base = 0; base < k; base += 32) {
     unsigned low[4], high[4];
 #pragma unroll
@@ -294,6 +301,43 @@ extern "C" size_t scratch_bytes(int n) {
   return n <= short_limit ? 16 * 256 * 130 * sizeof(float)
                           : 2048 * 7680 * sizeof(B);
 }
+// For full prompt chunks, prefer the large zero-workspace tiles measured on
+// Blackwell. Only select algorithms offered by the installed cuBLASLt.
+static const cublasLtMatmulAlgo_t *prompt_algo(int rows, int k,
+                                               cublasLtMatrixLayout_t a,
+                                               cublasLtMatrixLayout_t b,
+                                               cublasLtMatrixLayout_t c) {
+  static std::map<std::pair<int, int>, std::optional<cublasLtMatmulAlgo_t>>
+      cache;
+  auto [it, fresh] = cache.try_emplace({rows, k});
+  auto &choice = it->second;
+  if (fresh) {
+    cublasLtMatmulPreferenceOpaque_t pref;
+    cublasLtMatmulHeuristicResult_t options[8];
+    int count = 0;
+    if (cublasLtMatmulPreferenceInit(&pref) ||
+        cublasLtMatmulAlgoGetHeuristic(blas, &op, a, b, c, c, &pref, 8, options,
+                                       &count))
+      return nullptr;
+    for (int i = 0; i < count; i++) {
+      int tile = 0;
+      size_t bytes;
+      auto &candidate = options[i];
+      if (candidate.state || candidate.workspaceSize ||
+          cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo,
+                                               CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                               &tile, sizeof(tile), &bytes))
+        continue;
+      if (tile == CUBLASLT_MATMUL_TILE_256x128 ||
+          tile == CUBLASLT_MATMUL_TILE_128x128) {
+        choice = candidate.algo;
+        if (tile == CUBLASLT_MATMUL_TILE_256x128)
+          break;
+      }
+    }
+  }
+  return choice ? &*choice : nullptr;
+}
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows) {
   if (n == 1) {
@@ -301,17 +345,25 @@ extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
       project<false, 2048><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
     else
       project<false, 7680><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
-  } else if (n <= short_limit)
-    short_prompt<<<(rows + 63) / 64, 128, 0, stream>>>(w, x, y, n, k, rows);
-  else {
+  } else if (n <= short_limit) {
+    if (k == 2048)
+      short_prompt<2048><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
+    else
+      short_prompt<7680><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
+  } else {
     if (k == 2048)
       project<true, 2048><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
     else
       project<true, 7680><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
-    float a = 1, b = 0;
-    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &a, scratch,
-                     CUDA_R_16BF, k, x, CUDA_R_16BF, k, &b, y, CUDA_R_16BF,
-                     rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT))
+    cublasLtMatrixLayoutOpaque_t a, b, c;
+    if (cublasLtMatrixLayoutInit(&a, CUDA_R_16BF, k, rows, k) ||
+        cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, n, k) ||
+        cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, rows, n, rows))
+      return -1;
+    const auto *algo = n == 1024 ? prompt_algo(rows, k, &a, &b, &c) : nullptr;
+    float alpha = 1, beta = 0;
+    if (cublasLtMatmul(blas, &op, &alpha, scratch, &a, x, &b, &beta, y, &c, y,
+                       &c, algo, nullptr, 0, stream))
       return -1;
   }
   return cudaPeekAtLastError();
