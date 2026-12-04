@@ -1,0 +1,224 @@
+"""Train a rank-16 second pass on the frozen LFM3 QAD GGUF."""
+
+import json, random, re, math, time
+import gguf, torch
+import torch.nn.functional as F
+from tokenizers import Tokenizer
+from safetensors.torch import save_file
+
+torch.manual_seed(42)
+rng = random.Random(42)
+bf = torch.bfloat16
+tok = Tokenizer.from_file("/weights/tokenizer.json")
+
+
+def example(q, answer, sys=""):
+    p = (
+        "<|startoftext|>"
+        + sys
+        + "<|im_start|>user\n"
+        + q
+        + "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    )
+    enc = lambda s: tok.encode(s, add_special_tokens=False).ids
+    ids = enc(p)
+    return ids + enc(answer + "<|im_end|>"), len(ids)
+
+
+gsm = []
+for line in open("gsm-train.jsonl"):
+    r = json.loads(line)
+    e = example(
+        r["question"]
+        + "\nShow brief calculations. End with the final number after ####.",
+        re.sub(r"<<.*?>>", "", r["answer"]),
+    )
+    if len(e[0]) <= 256:
+        gsm.append(e)
+arc = []
+for name in ["easy", "arc"]:
+    for item in json.load(open("train-" + name + ".json"))["rows"][5:]:
+        r = item["row"]
+        c = r["choices"]
+        q = (
+            r["question"]
+            + "\n"
+            + "\n".join(k + ". " + v for k, v in zip(c["label"], c["text"]))
+        )
+        e = example(
+            q,
+            r["answerKey"],
+            "<|im_start|>system\nOutput only the correct option label. No reasoning or explanation.<|im_end|>\n",
+        )
+        if len(e[0]) <= 256:
+            arc.append(e)
+rng.shuffle(gsm)
+rng.shuffle(arc)
+valid = gsm[:32] + arc[:16]
+gsm, arc = gsm[32:], arc[16:]
+print("train", len(gsm), len(arc))
+w = {}
+for t in gguf.GGUFReader("/models/model.gguf").tensors:
+    shape = tuple(map(int, t.shape[::-1]))
+    dst = torch.empty(shape, device="cuda", dtype=bf)
+    data = t.data.reshape(shape[0], -1)
+    for j in range(0, shape[0], 2048):
+        z = gguf.dequantize(data[j : j + 2048], t.tensor_type)
+        dst[j : j + 2048].copy_(
+            torch.from_numpy(z.copy()).reshape_as(dst[j : j + 2048])
+        )
+    w[t.name.removesuffix(".weight")] = dst
+params = {}
+
+
+def pair(name, k):
+    params[name + ".a"] = torch.nn.Parameter(
+        torch.randn(16, k, device="cuda") / math.sqrt(k)
+    )
+    params[name + ".b"] = torch.nn.Parameter(torch.zeros(2048, 16, device="cuda"))
+
+
+pair("bridge", 2048)
+for i in range(8, 12):
+    pair(f"{i}.op", 2048)
+    pair(f"{i}.ff", 7680)
+
+
+def delta(x, name):
+    return F.linear(F.linear(x, params[name + ".a"].to(bf)), params[name + ".b"].to(bf))
+
+
+def norm(x, w):
+    return F.rms_norm(x, (x.size(-1),), eps=1e-5) * w
+
+
+angles = {}
+for local in (True, False):
+    j = torch.arange(64, device="cuda")
+    freq = (10000.0 if local else 1000000.0) ** (-j.float() / 64)
+    if not local:
+        freq[32:] = 0
+    theta = torch.outer(torch.arange(256, device="cuda"), freq)[:, None, :]
+    angles[local] = theta.cos().to(bf).float(), theta.sin().to(bf).float()
+
+
+def rotate(x, local):
+    c, s = (v[: x.size(1)] for v in angles[local])
+    a, b = x.float().chunk(2, -1)
+    return torch.cat((a * c - b * s, b * c + a * s), -1).to(bf)
+
+
+def forward(ids):
+    x = F.embedding(ids, w["token_embd"])
+    for visit, i in enumerate([*range(12), *range(8, 24)]):
+        if visit == 8:
+            anchor = x
+        if visit == 12:
+            x = x + delta(anchor - x, "bridge")
+        second = 12 <= visit < 16
+        scale = 0.5 if 8 <= i < 12 else 1.0
+
+        def get(k):
+            return w[f"blk.{i}.{k}"]
+
+        def proj(u, k):
+            return F.linear(u, get(k))
+
+        u = norm(x, get("attn_norm"))
+        if i >= 2 and i % 2 == 0:
+
+            def heads(k):
+                return proj(u, "attn_" + k).unflatten(-1, (-1, 128))
+
+            def qk(k):
+                return rotate(
+                    norm(heads(k), get("attn_" + k + "_norm")), i % 4 == 0
+                ).transpose(1, 2)
+
+            z = F.scaled_dot_product_attention(
+                qk("q"),
+                qk("k"),
+                heads("v").transpose(1, 2),
+                is_causal=True,
+                enable_gqa=True,
+            )
+            z = (
+                z.transpose(1, 2) * proj(u, "attn_gate").sigmoid().unsqueeze(-1)
+            ).flatten(2)
+            out = proj(z, "attn_output")
+        else:
+            a, b, c = proj(u, "shortconv.in_proj").chunk(3, -1)
+            z = b * F.conv1d(
+                F.pad((a * c).transpose(1, 2), (6, 0)),
+                get("shortconv.conv")[:, None, :],
+                groups=2048,
+            ).transpose(1, 2)
+            out = proj(z, "shortconv.out_proj")
+        if second:
+            out = out + delta(z, f"{i}.op")
+        x = x + norm(out, get("post_attention_norm")) * scale
+        u = norm(x, get("ffn_norm"))
+        z = F.silu(proj(u, "ffn_gate")) * proj(u, "ffn_up")
+        out = proj(z, "ffn_down")
+        if second:
+            out = out + delta(z, f"{i}.ff")
+        x = x + norm(out, get("post_ffw_norm")) * scale
+    return norm(x, w["output_norm"])
+
+
+def loss(batch):
+    n = max(len(ids) for ids, _ in batch)
+    x = torch.tensor([ids + [0] * (n - len(ids)) for ids, _ in batch], device="cuda")
+    mask = torch.tensor(
+        [[start <= j < len(ids) for j in range(1, n)] for ids, start in batch],
+        device="cuda",
+    )
+    h = forward(x[:, :-1])[mask]
+    return F.cross_entropy(F.linear(h, w["token_embd"]).float(), x[:, 1:][mask])
+
+
+opt = torch.optim.AdamW(params.values(), fused=True)
+best = float("inf")
+start = time.time()
+steps = 320
+for step in range(steps + 1):
+    if step:
+        opt.zero_grad(set_to_none=True)
+        opt.param_groups[0]["lr"] = (
+            0.00035
+            * min(step / 16, 1)
+            * (0.55 + 0.45 * math.cos(math.pi * step / steps))
+        )
+        pool = arc if step % 8 == 0 else gsm
+        l = loss(rng.sample(pool, 4))
+        l.backward()
+        torch.nn.utils.clip_grad_norm_(
+            list(params.values()), 1.0, error_if_nonfinite=True
+        )
+        opt.step()
+        if step % 10 == 0:
+            print(step, round(l.item(), 4), round(time.time() - start, 1))
+    if step % 40 == 0:
+        with torch.no_grad():
+            scores = [loss(valid[j : j + 4]).item() for j in range(0, 48, 4)]
+        score = sum(scores) / len(scores)
+        print(
+            "validation",
+            step,
+            score,
+            sum(scores[:8]) / 8,
+            sum(scores[8:]) / 4,
+            "peak MiB",
+            torch.cuda.max_memory_allocated() // 2**20,
+        )
+        if score < best:
+            best = score
+            save_file(
+                {k: v.detach().to(bf).cpu() for k, v in params.items()},
+                "loop.safetensors",
+                metadata={
+                    "step": str(step),
+                    "model": "LFM3-1.7B-QAD-Q4_0",
+                    "loop": "8-11 x2 scale 0.5",
+                },
+            )

@@ -1,3 +1,4 @@
+mod adapter;
 use super::{gguf::FileMap, Result};
 use std::{
     ffi::{c_char, c_void, CStr},
@@ -103,6 +104,7 @@ pub struct LayerLoop {
     pub end: usize,
     pub passes: usize,
     pub scale: f32,
+    pub adapter: Option<std::path::PathBuf>,
 }
 struct Layer {
     before: Buf,
@@ -216,6 +218,7 @@ impl Workspace {
     }
 }
 pub struct Engine {
+    adapter: Option<adapter::Adapter>,
     cache: Cache,
     layers: Vec<Rc<Layer>>,
     vocab: Buf,
@@ -239,6 +242,11 @@ impl Engine {
                 .map_or(1.0, |cfg| cfg.scale);
             layers.push(Rc::new(Layer::load(&f, i, scale)?));
         }
+        let adapter = looping
+            .as_ref()
+            .and_then(|c| c.adapter.as_deref())
+            .map(adapter::Adapter::load)
+            .transpose()?;
         if let Some(cfg) = looping {
             // Each visit gets its own cache entry. Only the weights are shared.
             let block = layers[cfg.start..=cfg.end].to_vec();
@@ -256,6 +264,7 @@ impl Engine {
         let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
         check(unsafe { pack_vocabulary(vocab.0, codes.0, scale.0) })?;
         Ok(Self {
+            adapter,
             cache: Cache::default(),
             layers,
             vocab,
@@ -336,7 +345,22 @@ impl Engine {
             let proj = |w: &Buf, input, out, k, rows| {
                 check(linear(w.0, input, out, work.scratch.0, n, k, rows))
             };
-            if index == 0 || skip > 0 {
+            let extra = if let Some(ad) = &self.adapter {
+                if index == 8 {
+                    check(copy_state(ad.anchor.0, x, n as usize * 4096))?;
+                }
+                if index == 12 {
+                    ad.bridge.add(ad.anchor.0, x, x, ad.tmp.0, n);
+                }
+                index
+                    .checked_sub(12)
+                    .and_then(|i| ad.layers.get(i))
+                    .map(|pair| (pair, ad.tmp.0))
+            } else {
+                None
+            };
+            // The bridge changes x after the preceding fused normalization.
+            if index == 0 || skip > 0 || (index == 12 && extra.is_some()) {
                 rms_norm(x, l.before.0, y, n, 0);
             }
             match &l.op {
@@ -388,11 +412,17 @@ impl Engine {
                     proj(output, z, y, 2048, 2048)?;
                 }
             }
+            if let Some(((op, _), tmp)) = extra {
+                op.add(z, null_mut(), y, tmp, n);
+            }
             residual_norm(y, l.after.0, x, l.ff.0, n);
             proj(&l.gate, y, a, 2048, 7680)?;
             proj(&l.up, y, b, 2048, 7680)?;
             silu(a, b, n);
             proj(&l.down, a, y, 7680, 2048)?;
+            if let Some(((_, ff), tmp)) = extra {
+                ff.add(a, null_mut(), y, tmp, n);
+            }
             // The last convolution reads a trimmed slice at the start of y.
             if last || (index + 2 == self.layers.len() && n > 7) {
                 rms_norm(y, l.post.0, x, n, 1);

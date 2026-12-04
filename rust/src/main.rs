@@ -5,12 +5,19 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let usage = "usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS [--layer-loop [START END PASSES [SCALE]]]";
+    let usage = "usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS [--layer-loop [START END PASSES [SCALE]] | --loop-adapter FILE]";
     if args.len() < 4 {
         return Err(usage.into());
     }
     let looping = match &args[4..] {
         [] => None,
+        [flag, path] if flag == "--loop-adapter" => Some(gpu::LayerLoop {
+            start: 8,
+            end: 11,
+            passes: 2,
+            scale: 0.5,
+            adapter: Some(path.into()),
+        }),
         [flag, rest @ ..] if flag == "--layer-loop" => {
             let (start, end, passes) = match rest {
                 [] => (8, 11, 2),
@@ -36,6 +43,7 @@ fn main() -> Result<()> {
                 end,
                 passes,
                 scale,
+                adapter: None,
             })
         }
         _ => return Err(usage.into()),

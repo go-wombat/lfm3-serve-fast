@@ -46,6 +46,27 @@ The GSM8K row uses the first 40 test questions, a 192-token limit and the final 
 
 On the next 40 GSM8K questions with a 512-token limit, default inference scored 36/40 and averaged 692 ms per answer. The 8–11 preset scored 33/40 and averaged 809 ms. It fixed one answer and lost four. Raising the scale to 0.6 scored 35/40 at 726 ms. We keep looping off by default.
 
+### Trained second pass
+
+Use `--loop-adapter /native/loop.safetensors` at startup. This selects the same 8–11 preset and adds a rank-16 bridge from the original block input plus eight second-pass projection updates. Rust loads the BF16 weights directly. The adapter has 950,272 parameters.
+
+| Mode | GSM8K /40 | ARC Easy /100 | ARC Challenge /100 |
+|---|---:|---:|---:|
+| Default | 36 | 84 | 60 |
+| Loop | 33 | 79 | 57 |
+| Trained loop | 23 | 83 | 71 |
+
+GSM8K uses test rows 40–79. ARC uses the first 100 test rows per split with five training examples. Counting repeated labels such as BB as B gives Challenge scores of 71, 65 and 71. Keep the default for general use.
+
+To reproduce, run `python train_loop.py` with CUDA PyTorch, gguf, tokenizers and safetensors. Mount the QAD Q4 GGUF at `/models/model.gguf` and the tokenizer at `/weights/tokenizer.json`. Put these inputs in the working directory.
+
+- [gsm-train.jsonl](https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/train.jsonl)
+- [train-easy.json](https://datasets-server.huggingface.co/rows?dataset=allenai%2Fai2_arc&config=ARC-Easy&split=train&offset=0&length=100)
+- [train-arc.json](https://datasets-server.huggingface.co/rows?dataset=allenai%2Fai2_arc&config=ARC-Challenge&split=train&offset=0&length=100)
+
+Training freezes the dequantized base and writes the best validation checkpoint to `loop.safetensors`. Step 160 of 320 won on 32 held-out math and 16 science training examples. Peak allocated training memory was 5,330 MiB.
+
+
 ## Memory
 
 All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. At 33–96 tokens the large projections still read Q4 directly. Smaller projections use cuBLASLt. This cuts temporary projection storage from 30 to 8 MiB. Longer chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in VRAM.
