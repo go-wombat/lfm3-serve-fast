@@ -23,14 +23,23 @@ modes.add_argument(
     action="store_true",
     help="Train the same eight projections in one pass with hidden-state distillation",
 )
-args = parser.parse_args()
-single = args.single
-hidden = args.hidden
-distill = args.distill or hidden or single
-output = (
-    "single" if single else "hidden" if hidden else "distilled" if distill else "loop"
+modes.add_argument(
+    "--openmath",
+    metavar="JSONL",
+    help="Train a single-pass adapter on verified Llama 405B solutions",
 )
-rank = 64 if distill else 16
+args = parser.parse_args()
+single = args.single or bool(args.openmath)
+hidden = args.hidden
+distill = args.distill or hidden or args.single
+if args.openmath:
+    output, peak_lr = "openmath", 0.00004
+elif distill:
+    output = "single" if single else "hidden" if hidden else "distilled"
+    peak_lr = 0.00008
+else:
+    output, peak_lr = "loop", 0.00035
+rank = 64 if distill or single else 16
 torch.manual_seed(42)
 rng = random.Random(42)
 bf = torch.bfloat16
@@ -51,7 +60,7 @@ def example(q, answer, sys=""):
 
 
 gsm = []
-for line in open("gsm-train.jsonl"):
+for line in open(args.openmath or "gsm-train.jsonl"):
     r = json.loads(line)
     e = example(
         r["question"]
@@ -61,26 +70,32 @@ for line in open("gsm-train.jsonl"):
     if len(e[0]) <= 256:
         gsm.append(e)
 arc = []
-for name in ["easy", "arc"]:
-    for item in json.load(open("train-" + name + ".json"))["rows"][5:]:
-        r = item["row"]
-        c = r["choices"]
-        q = (
-            r["question"]
-            + "\n"
-            + "\n".join(k + ". " + v for k, v in zip(c["label"], c["text"]))
-        )
-        e = example(
-            q,
-            r["answerKey"],
-            "<|im_start|>system\nOutput only the correct option label. No reasoning or explanation.<|im_end|>\n",
-        )
-        if len(e[0]) <= 256:
-            arc.append(e)
-rng.shuffle(gsm)
-rng.shuffle(arc)
-valid = gsm[:32] + arc[:16]
-gsm, arc = gsm[32:], arc[16:]
+if args.openmath:
+    rng.shuffle(gsm)
+    valid, gsm = gsm[:48], gsm[48:]
+    if len(gsm) < 2:
+        raise ValueError("Need at least 50 teacher examples fitting 256 tokens")
+else:
+    for name in ["easy", "arc"]:
+        for item in json.load(open("train-" + name + ".json"))["rows"][5:]:
+            r = item["row"]
+            c = r["choices"]
+            q = (
+                r["question"]
+                + "\n"
+                + "\n".join(k + ". " + v for k, v in zip(c["label"], c["text"]))
+            )
+            e = example(
+                q,
+                r["answerKey"],
+                "<|im_start|>system\nOutput only the correct option label. No reasoning or explanation.<|im_end|>\n",
+            )
+            if len(e[0]) <= 256:
+                arc.append(e)
+    rng.shuffle(gsm)
+    rng.shuffle(arc)
+    valid = gsm[:32] + arc[:16]
+    gsm, arc = gsm[32:], arc[16:]
 orca = []
 if distill:
     for line in open("orca.jsonl"):
@@ -261,18 +276,24 @@ if hidden:
 best = float("inf")
 start = time.time()
 steps = 3000 if distill else 320
+if args.openmath:
+    steps = min(3000, len(gsm) // 2)
 for step in range(steps + 1):
     if step:
         opt.zero_grad(set_to_none=True)
         opt.param_groups[0]["lr"] = (
-            (0.00008 if distill else 0.00035)
+            peak_lr
             * min(step / 16, 1)
             * (0.55 + 0.45 * math.cos(math.pi * step / steps))
         )
         if hidden:
             opt.param_groups[1]["lr"] = 50 * opt.param_groups[0]["lr"]
-        pool = arc if step % 8 == 0 else orca if distill and step % 2 else gsm
-        l = loss(rng.sample(pool, 2 if distill else 4))
+        if args.openmath:
+            batch = gsm[2 * step - 2 : 2 * step]
+        else:
+            pool = arc if step % 8 == 0 else orca if distill and step % 2 else gsm
+            batch = rng.sample(pool, 2 if distill else 4)
+        l = loss(batch)
         l.backward()
         torch.nn.utils.clip_grad_norm_(
             list(params.values()) + ([mix_logit] if hidden else []),
@@ -282,7 +303,7 @@ for step in range(steps + 1):
         opt.step()
         if step % 10 == 0:
             print(step, round(l.item(), 4), round(time.time() - start, 1))
-    if step % (250 if distill else 40) == 0 or step == 320:
+    if step % (250 if distill or single else 40) == 0 or step in (320, steps):
         with torch.no_grad():
             scores = [loss(valid[j : j + 4]).item() for j in range(0, 48, 4)]
         score = sum(scores) / len(scores)
@@ -290,8 +311,7 @@ for step in range(steps + 1):
             "validation",
             step,
             score,
-            sum(scores[:8]) / 8,
-            sum(scores[8:]) / 4,
+            *([] if args.openmath else [sum(scores[:8]) / 8, sum(scores[8:]) / 4]),
             "peak MiB",
             torch.cuda.max_memory_allocated() // 2**20,
         )
@@ -300,6 +320,8 @@ for step in range(steps + 1):
             "model": "LFM3-1.7B-QAD-Q4_0",
             "loop": "none" if single else "8-11 x2 scale 0.5",
         }
+        if args.openmath:
+            meta["teacher"] = "Llama-3.1-405B-Instruct via NVIDIA OpenMathInstruct-2"
         if hidden:
             meta["input_mix"] = str(mix_logit.sigmoid().item())
             print("input_mix", meta["input_mix"])

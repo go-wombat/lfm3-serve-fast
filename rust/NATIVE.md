@@ -37,6 +37,19 @@ The best checkpoint was step 3,000. The run took 403 seconds. Each accuracy colu
 
 The merged model fixed five baseline math errors and lost four correct answers. Squared merge error was 0.948 times the squared update norm. Keep the default.
 
+### Llama 3.1 405B as the teacher
+
+Use the three `train_1M` shards of [NVIDIA OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2/tree/469216e3f46f4dacf476b382e192485ea51a143e/data) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) and the original GSM8K training file.
+
+```sh
+uv run --with duckdb python prepare_openmath.py gsm-train.jsonl train_1M-*.parquet > openmath.jsonl
+python train_loop.py --openmath openmath.jsonl
+```
+
+The extractor keeps the shortest matching solution per original question, checks its boxed number against GSM8K and reformats the final answer. Of the examples fitting 256 tokens, 5,944 went to training and 48 to validation. The single-pass adapter learns directly from the published solutions using answer cross-entropy. Load it with `--adapter /native/openmath.safetensors`.
+
+The best checkpoint was the last step (2,972). It scored 75/100 on GSM8K, 83/100 on ARC Easy and 69/100 on ARC Challenge with repeated labels accepted. Mean math response length fell from 175 to 146 tokens and mean latency fell from 759 to 657 ms. Decode ran at 228 tok/s. The run changed the data and training objective together. Keep the default for accuracy.
+
 ## Layer looping
 
 Start the engine with `--layer-loop` to run layers 8–11 twice for every request. Omit the flag for ordinary inference. The HTTP API stays unchanged.
