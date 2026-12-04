@@ -39,8 +39,7 @@ extern "C" {
         local: i32,
         n: i32,
     );
-    fn vocabulary(out: *mut P, src: *const u8, codes: P, scale: P) -> i32;
-    fn free_vocab(p: P);
+    fn pack_vocabulary(vocab: P, codes: P, scale: P) -> i32;
     fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32);
     fn advance(pos: P, n: i32);
 }
@@ -72,12 +71,6 @@ impl Buf {
 impl Drop for Buf {
     fn drop(&mut self) {
         unsafe { release(self.0) }
-    }
-}
-struct Vocabulary(P);
-impl Drop for Vocabulary {
-    fn drop(&mut self) {
-        unsafe { free_vocab(self.0) }
     }
 }
 struct Graph(P);
@@ -205,7 +198,7 @@ impl Workspace {
 pub struct Engine {
     cache: Cache,
     layers: Vec<Layer>,
-    vocab: Vocabulary,
+    vocab: Buf,
     codes: Buf,
     scale: Buf,
     last: Buf,
@@ -221,14 +214,12 @@ impl Engine {
         let layers = (0..24).map(|i| Layer::load(&f, i)).collect::<Result<_>>()?;
         let codes = Buf::new(128000 * 512)?;
         let scale = Buf::new(128000 * 4)?;
-        let mut ptr = null_mut();
-        let bytes = f.tensor("token_embd", &[2048, 128000], 14)?;
-        check(unsafe { vocabulary(&mut ptr, bytes.as_ptr(), codes.0, scale.0) })?;
-
+        let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
+        check(unsafe { pack_vocabulary(vocab.0, codes.0, scale.0) })?;
         Ok(Self {
             cache: Cache::default(),
             layers,
-            vocab: Vocabulary(ptr),
+            vocab,
             codes,
             scale,
             last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,

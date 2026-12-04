@@ -17,24 +17,26 @@ The server supports /health, /v1/models and /v1/chat/completions with greedy dec
 
 ## Memory
 
-Q4 weights stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. Larger chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in pinned RAM.
+All model weights and KV state stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. Larger chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in VRAM.
 
 The cache grows in 1,024-token increments and shrinks when a request needs less than half its capacity. Matching prompt chunks reuse global KV rows and a snapshot of the sliding windows and convolution history.
 
-On RTX PRO 2000, short requests used 1,216 MiB VRAM and about 787 MiB host PSS. The previous Python server reserved two full windows and used 7,032 MiB VRAM and about 2,080 MiB PSS. A repeated document took 185 ms after 4.215 s on the first request, with identical output.
+On RTX PRO 2000, a short request uses 1,422 MiB VRAM and about 570 MiB host PSS. At 131,007 input tokens plus 65 generated tokens, observed VRAM peaked at 3,022 MiB and settled at 2,966 MiB. The previous Python server reserved two full windows and used 7,032 MiB VRAM.
 
 ## Single request
 
-The native measurements use local streaming HTTP, repeated project notes and 65 generated tokens. Time to first output includes prompt processing. Python rates are the earlier single-sequence graph measurements at the same lengths, with a different prompt ending.
+Local streaming HTTP, repeated project notes and 65 generated tokens. Both vocabulary placements use the same Q4 layers, INT2 ranking and BF16 cache.
 
-| Input | First output | Rust tok/s | Previous Python tok/s |
+| Input | GPU first output | GPU tok/s | RAM vocabulary tok/s |
 |---:|---:|---:|---:|
-| 1,024 | 114 ms | 215 | 232 |
-| 8,192 | 815 ms | 195 | 220 |
-| 32,768 | 3.70 s | 155 | 176 |
-| 131,007 (first native build) | 22.20 s | 86 | — |
+| 1,024 | 113 ms | 215.2 | 214.3 |
+| 8,192 | 809 ms | 197.5 | 197.5 |
+| 32,768 | 3.69 s | 160.6 | 160.7 |
+| 131,007 | 22.12 s | 93.4 | — |
 
-On a 30-token invoice prompt, median warm HTTP time for one output token fell from 18.63 to 13.47 ms. All eight short responses matched the previous native build. Specializing Q4 projections for the two input widths and staging selected Q6 rows in shared memory improved decode. Grouping sibling projections saved less than 1%. Reading four KV rows ahead slowed 32K decode from 155 to 146 tokens/s. Both experiments were dropped.
+Moving the Q6 table from RAM to VRAM preserved all eight short answers and both long document answers. The 30-token invoice prompt took 13.51 ms for one output token, compared with 13.60 ms with the table in RAM.
+
+At global cache capacities of 4,096 tokens and above, one warp shares each KV row across four query heads. This raised 32K decode from 155.2 to 160.7 tokens/s with the RAM vocabulary. Short and sliding windows keep one head per warp. Alternate Q4 unpacking and unroll factors gave no meaningful gain. Grouping sibling projections saved less than 1%. Reading four KV rows ahead slowed 32K decode.
 
 ## Output comparison
 

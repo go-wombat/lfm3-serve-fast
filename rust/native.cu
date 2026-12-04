@@ -104,7 +104,7 @@ extern "C" void embed(const U *w, const int *ids, B *y, int n) {
   get_rows<<<dim3(n, 8), 256, 0, stream>>>(w, ids, y);
 }
 // Fit the same four-level INT2 ranking table as the original QAD server.
-// Only 128 selected rows are read from the mapped Q6_K vocabulary per token.
+// Only 128 selected rows are read from the GPU Q6_K vocabulary per token.
 #include <cub/block/block_radix_sort.cuh>
 __global__ void pack(const U *w, U *codes, float *scale) {
   int t = threadIdx.x, r = blockIdx.x;
@@ -132,13 +132,10 @@ __global__ void pack(const U *w, U *codes, float *scale) {
     codes[r * 512 + t + i * 256] =
         q[i] | q[i + 2] << 2 | q[i + 4] << 4 | q[i + 6] << 6;
 }
-extern "C" int vocabulary(U **out, const U *src, U *codes, float *scale) {
-  CHECK(cudaHostAlloc(out, 128000 * 1680, cudaHostAllocMapped));
-  memcpy(*out, src, 128000 * 1680);
-  pack<<<128000, 256, 0, stream>>>(*out, codes, scale);
+extern "C" int pack_vocabulary(const U *vocab, U *codes, float *scale) {
+  pack<<<128000, 256, 0, stream>>>(vocab, codes, scale);
   return cudaStreamSynchronize(stream);
 }
-extern "C" void free_vocab(U *p) { cudaFreeHost(p); }
 __global__ void rank_rows(const U *w, const float *scale, const B *x,
                           float *out) {
   int r = blockIdx.x * 4 + threadIdx.x / 32;
@@ -170,7 +167,7 @@ __global__ void select_rows(const float *score, const int *in, int *out,
 }
 __global__ void rescore(const U *w, const B *x, const int *ids, float *out) {
   int r = blockIdx.x;
-  // Fetch each mapped vocabulary row once over PCIe, in aligned bursts.
+  // Load each selected row once before unpacking its Q6 blocks.
   __shared__ uint4 row[105];
   if (threadIdx.x < 105)
     row[threadIdx.x] =
