@@ -1,0 +1,414 @@
+use super::{gguf::FileMap, Result};
+use std::{
+    ffi::{c_char, c_void, CStr},
+    path::Path,
+    ptr::null_mut,
+};
+type P = *mut c_void;
+extern "C" {
+    fn init() -> i32;
+    fn alloc(p: *mut P, n: usize) -> i32;
+    fn release(p: P);
+    fn upload(p: P, src: *const c_void, n: usize) -> i32;
+    fn copy_state(dst: P, src: P, n: usize) -> i32;
+    fn clear(p: P, n: usize) -> i32;
+    fn read_id(p: P, out: *mut u32) -> i32;
+    fn begin_graph() -> i32;
+    fn end_graph(g: *mut P) -> i32;
+    fn replay(g: P) -> i32;
+    fn drop_graph(g: P);
+    fn error_text(e: i32) -> *const c_char;
+    fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
+    fn embed(w: P, ids: P, y: P, n: i32);
+    fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
+    fn silu(g: P, u: P, n: i32);
+    fn conv(x: P, w: P, state: P, y: P, n: i32);
+    fn attention(
+        q: P,
+        k: P,
+        v: P,
+        g: P,
+        qw: P,
+        kw: P,
+        kv: P,
+        y: P,
+        parts: P,
+        pos: P,
+        cap: i32,
+        local: i32,
+        n: i32,
+    );
+    fn vocabulary(out: *mut P, src: *const u8, codes: P, scale: P) -> i32;
+    fn free_vocab(p: P);
+    fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32);
+    fn advance(pos: P, n: i32);
+}
+fn check(e: i32) -> Result<()> {
+    if e != 0 {
+        return Err(unsafe { CStr::from_ptr(error_text(e)) }
+            .to_string_lossy()
+            .into_owned()
+            .into());
+    }
+    Ok(())
+}
+struct Buf(P, usize);
+impl Buf {
+    fn new(bytes: usize) -> Result<Self> {
+        let mut p = null_mut();
+        check(unsafe { alloc(&mut p, bytes) })?;
+        Ok(Self(p, bytes))
+    }
+    fn load(data: &[u8]) -> Result<Self> {
+        let b = Self::new(data.len())?;
+        check(unsafe { upload(b.0, data.as_ptr().cast(), data.len()) })?;
+        Ok(b)
+    }
+    fn zero(&self) -> Result<()> {
+        check(unsafe { clear(self.0, self.1) })
+    }
+}
+impl Drop for Buf {
+    fn drop(&mut self) {
+        unsafe { release(self.0) }
+    }
+}
+struct Vocabulary(P);
+impl Drop for Vocabulary {
+    fn drop(&mut self) {
+        unsafe { free_vocab(self.0) }
+    }
+}
+struct Graph(P);
+impl Drop for Graph {
+    fn drop(&mut self) {
+        unsafe { drop_graph(self.0) }
+    }
+}
+enum Op {
+    Conv {
+        input: Buf,
+        filter: Buf,
+        output: Buf,
+    },
+    Att {
+        q: Buf,
+        k: Buf,
+        v: Buf,
+        g: Buf,
+        qw: Buf,
+        kw: Buf,
+        output: Buf,
+        local: bool,
+    },
+}
+struct Layer {
+    before: Buf,
+    after: Buf,
+    ff: Buf,
+    post: Buf,
+    gate: Buf,
+    up: Buf,
+    down: Buf,
+    op: Op,
+}
+impl Layer {
+    fn load(f: &FileMap, i: usize) -> Result<Self> {
+        let get = |key: &str, dims: &[usize], ty| {
+            Buf::load(f.tensor(&format!("blk.{i}.{key}"), dims, ty)?)
+        };
+        let norm = |key| get(key, &[2048], 0);
+        let mat = |key: &str, k, n| {
+            let src = f.tensor(&format!("blk.{i}.{key}"), &[k, n], 2)?;
+            let mut packed = vec![0; src.len()];
+            let (values, scales) = packed.split_at_mut(k * n / 2);
+            for ((b, v), s) in src
+                .chunks_exact(18)
+                .zip(values.chunks_exact_mut(16))
+                .zip(scales.chunks_exact_mut(2))
+            {
+                v.copy_from_slice(&b[2..]);
+                s.copy_from_slice(&b[..2]);
+            }
+            Buf::load(&packed)
+        };
+        let op = if i >= 2 && i % 2 == 0 {
+            Op::Att {
+                q: mat("attn_q", 2048, 2048)?,
+                k: mat("attn_k", 2048, 512)?,
+                v: mat("attn_v", 2048, 512)?,
+                g: mat("attn_gate", 2048, 16)?,
+                qw: get("attn_q_norm", &[128], 0)?,
+                kw: get("attn_k_norm", &[128], 0)?,
+                output: mat("attn_output", 2048, 2048)?,
+                local: i % 4 == 0,
+            }
+        } else {
+            Op::Conv {
+                input: mat("shortconv.in_proj", 2048, 6144)?,
+                filter: get("shortconv.conv", &[7, 2048], 0)?,
+                output: mat("shortconv.out_proj", 2048, 2048)?,
+            }
+        };
+        Ok(Self {
+            op,
+            before: norm("attn_norm")?,
+            after: norm("post_attention_norm")?,
+            ff: norm("ffn_norm")?,
+            post: norm("post_ffw_norm")?,
+            gate: mat("ffn_gate", 2048, 7680)?,
+            up: mat("ffn_up", 2048, 7680)?,
+            down: mat("ffn_down", 7680, 2048)?,
+        })
+    }
+}
+const CHUNK: usize = 1024;
+// Preserve the previous sliding window while writing the next prompt chunk.
+const RING: usize = CHUNK + 256;
+pub const LIMIT: usize = 131072;
+#[derive(Default)]
+struct Cache {
+    prefix: Vec<u32>,
+    saved: Vec<Buf>,
+    graph: Option<Graph>,
+    states: Vec<Buf>,
+    capacity: usize,
+}
+pub struct Engine {
+    cache: Cache,
+    layers: Vec<Layer>,
+    vocab: Vocabulary,
+    codes: Buf,
+    scale: Buf,
+    last: Buf,
+    ids: Buf,
+    pos: Buf,
+    x: Buf,
+    y: Buf,
+    z: Buf,
+    a: Buf,
+    b: Buf,
+    v: Buf,
+    g: Buf,
+    scratch: Buf,
+    scores: Buf,
+}
+impl Engine {
+    pub fn load(path: &Path) -> Result<Self> {
+        check(unsafe { init() })?;
+        let f = FileMap::open(path)?;
+        let layers = (0..24).map(|i| Layer::load(&f, i)).collect::<Result<_>>()?;
+        let codes = Buf::new(128000 * 512)?;
+        let scale = Buf::new(128000 * 4)?;
+        let mut ptr = null_mut();
+        let bytes = f.tensor("token_embd", &[2048, 128000], 14)?;
+        check(unsafe { vocabulary(&mut ptr, bytes.as_ptr(), codes.0, scale.0) })?;
+        let rows = |width| Buf::new(CHUNK * width * 2);
+        Ok(Self {
+            cache: Cache::default(),
+            layers,
+            vocab: Vocabulary(ptr),
+            codes,
+            scale,
+            last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,
+            ids: Buf::new(CHUNK * 4)?,
+            pos: Buf::new(4)?,
+            x: rows(2048)?,
+            y: rows(2048)?,
+            z: rows(2048)?,
+            a: rows(7680)?,
+            b: rows(7680)?,
+            v: rows(512)?,
+            g: rows(16)?,
+            scratch: Buf::new(2048 * 7680 * 2)?,
+            scores: Buf::new(128000 * 4)?,
+        })
+    }
+    // Allocate only between requests. Captured addresses stay valid until growth.
+    pub fn prepare(&mut self, length: usize) -> Result<()> {
+        if !(1..=LIMIT).contains(&length) {
+            return Err("context exceeds 131072 tokens".into());
+        }
+        let capacity = length.next_multiple_of(CHUNK);
+        if self.cache.capacity < capacity
+            || self.cache.capacity > 2 * capacity
+            || self.cache.graph.is_none()
+        {
+            self.cache = Cache::default();
+            let states = self
+                .layers
+                .iter()
+                .map(|l| {
+                    Buf::new(match l.op {
+                        Op::Conv { .. } => 7 * 2048 * 2,
+                        Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
+                    })
+                })
+                .collect::<Result<_>>()?;
+            self.cache.states = states;
+            self.cache.capacity = capacity;
+            unsafe {
+                check(begin_graph())?;
+                self.forward(1, true)?;
+                let mut g = null_mut();
+                check(end_graph(&mut g))?;
+                self.cache.graph = Some(Graph(g));
+            }
+        }
+        self.pos.zero()
+    }
+    // Global KV rows survive decode. Only the convolution history and sliding
+    // rings need a snapshot at the last complete, non-final prompt chunk.
+    fn snapshot(&mut self, restore: bool) -> Result<()> {
+        let mut index = 0;
+        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
+            if matches!(layer.op, Op::Att { local: false, .. }) {
+                continue;
+            }
+            if index == self.cache.saved.len() {
+                self.cache.saved.push(Buf::new(state.1)?)
+            }
+            let saved = &self.cache.saved[index];
+            let (dst, src) = if restore {
+                (state, saved)
+            } else {
+                (saved, state)
+            };
+            check(unsafe { copy_state(dst.0, src.0, state.1) })?;
+            index += 1;
+        }
+        Ok(())
+    }
+    unsafe fn forward(&self, n: i32, final_chunk: bool) -> Result<()> {
+        let (x, y, z, a, b) = (self.x.0, self.y.0, self.z.0, self.a.0, self.b.0);
+        let proj = |w: &Buf, input, out, k, rows| {
+            check(linear(w.0, input, out, self.scratch.0, n, k, rows))
+        };
+        embed(self.vocab.0, self.ids.0, x, n);
+        for (l, state) in self.layers.iter().zip(&self.cache.states) {
+            rms_norm(x, l.before.0, y, n, 0);
+            match &l.op {
+                Op::Conv {
+                    input,
+                    filter,
+                    output,
+                } => {
+                    proj(input, y, a, 2048, 6144)?;
+                    conv(a, filter.0, state.0, z, n);
+                    proj(output, z, y, 2048, 2048)?;
+                }
+                Op::Att {
+                    q,
+                    k,
+                    v,
+                    g,
+                    qw,
+                    kw,
+                    output,
+                    local,
+                } => {
+                    proj(q, y, a, 2048, 2048)?;
+                    proj(k, y, b, 2048, 512)?;
+                    proj(v, y, self.v.0, 2048, 512)?;
+                    proj(g, y, self.g.0, 2048, 16)?;
+                    attention(
+                        a,
+                        b,
+                        self.v.0,
+                        self.g.0,
+                        qw.0,
+                        kw.0,
+                        state.0,
+                        z,
+                        self.scratch.0,
+                        self.pos.0,
+                        if *local {
+                            RING as i32
+                        } else {
+                            self.cache.capacity as i32
+                        },
+                        *local as i32,
+                        n,
+                    );
+                    proj(output, z, y, 2048, 2048)?;
+                }
+            }
+            rms_norm(y, l.after.0, x, n, 1);
+            rms_norm(x, l.ff.0, y, n, 0);
+            proj(&l.gate, y, a, 2048, 7680)?;
+            proj(&l.up, y, b, 2048, 7680)?;
+            silu(a, b, n);
+            proj(&l.down, a, y, 7680, 2048)?;
+            rms_norm(y, l.post.0, x, n, 1);
+        }
+        if final_chunk {
+            rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);
+            head(
+                self.vocab.0,
+                self.codes.0,
+                self.scale.0,
+                y,
+                self.scores.0,
+                self.scratch.0,
+                self.ids.0,
+                self.pos.0,
+                n,
+            );
+        } else {
+            advance(self.pos.0, n)
+        }
+        Ok(())
+    }
+    fn token(&self) -> Result<u32> {
+        let mut id = 0;
+        check(unsafe { read_id(self.ids.0, &mut id) })?;
+        Ok(id)
+    }
+    pub fn generate(
+        &mut self,
+        ids: &[u32],
+        limit: usize,
+        mut emit: impl FnMut(u32) -> Result<bool>,
+    ) -> Result<()> {
+        if ids.is_empty() || limit == 0 || limit > LIMIT || ids.iter().any(|&i| i >= 128000) {
+            return Err("invalid tokens or limit".into());
+        }
+        self.prepare(ids.len() + limit - 1)?;
+        let mut offset = self.cache.prefix.len();
+        if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
+            self.snapshot(true)?;
+            unsafe { advance(self.pos.0, offset as i32) }
+        } else {
+            offset = 0;
+            self.cache.prefix.clear();
+            for (l, b) in self.layers.iter().zip(&self.cache.states) {
+                if matches!(l.op, Op::Conv { .. }) {
+                    b.zero()?
+                }
+            }
+        }
+        let boundary = (ids.len() - 1) / CHUNK * CHUNK;
+        let mut chunks = ids[offset..].chunks(CHUNK).peekable();
+        while let Some(chunk) = chunks.next() {
+            unsafe {
+                check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
+                self.forward(chunk.len() as i32, chunks.peek().is_none())?;
+            }
+            offset += chunk.len();
+            if offset == boundary {
+                self.snapshot(false)?;
+                self.cache.prefix = ids[..offset].to_vec();
+            }
+        }
+        for i in 0..limit {
+            if i != 0 {
+                check(unsafe { replay(self.cache.graph.as_ref().unwrap().0) })?
+            }
+            let id = self.token()?;
+            if id == 124900 || !emit(id)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

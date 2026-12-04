@@ -1,3 +1,5 @@
+See [the standalone Rust and CUDA server](NATIVE.md) for native inference.
+
 # Rust greedy decode experiment
 
 The optional CLI flag `--rust-decode` runs the generation loop in a Rust shared library. Python still loads the weights, captures the graphs, processes the prompt and returns the first token. Rust borrows the executable CUDA graph and current stream for the remaining tokens. The HTTP scheduler is unchanged.

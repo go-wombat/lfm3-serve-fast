@@ -1,0 +1,380 @@
+// LFM3-1.7B QAD. Rust owns weights, buffers, graph lifetime and scheduling.
+#include <cstdio>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+using B = __nv_bfloat16;
+using U = unsigned char;
+static cudaStream_t stream;
+static cublasHandle_t blas;
+static cudaGraph_t graph;
+#define CHECK(x)                                                               \
+  do {                                                                         \
+    auto e = (x);                                                              \
+    if (e != cudaSuccess)                                                      \
+      return int(e);                                                           \
+  } while (0)
+extern "C" int init() {
+  CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  if (cublasCreate(&blas) || cublasSetStream(blas, stream))
+    return -1;
+  return 0;
+}
+extern "C" int alloc(void **p, size_t n) {
+  CHECK(cudaMalloc(p, n));
+  return 0;
+}
+extern "C" void release(void *p) { cudaFree(p); }
+extern "C" int upload(void *p, const void *src, size_t n) {
+  CHECK(cudaMemcpyAsync(p, src, n, cudaMemcpyHostToDevice, stream));
+  return cudaStreamSynchronize(stream);
+}
+extern "C" int copy_state(void *dst, const void *src, size_t n) {
+  return cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, stream);
+}
+extern "C" int clear(void *p, size_t n) {
+  return cudaMemsetAsync(p, 0, n, stream);
+}
+extern "C" int read_id(int *src, int *out) {
+  CHECK(cudaMemcpyAsync(out, src, 4, cudaMemcpyDeviceToHost, stream));
+  return cudaStreamSynchronize(stream);
+}
+extern "C" int begin_graph() {
+  return cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+}
+extern "C" int end_graph(cudaGraphExec_t *out) {
+  CHECK(cudaStreamEndCapture(stream, &graph));
+  auto e = cudaGraphInstantiate(out, graph, 0);
+  cudaGraphDestroy(graph);
+  return e;
+}
+extern "C" int replay(cudaGraphExec_t g) { return cudaGraphLaunch(g, stream); }
+extern "C" void drop_graph(cudaGraphExec_t g) { cudaGraphExecDestroy(g); }
+extern "C" const char *error_text(int e) {
+  return e < 0 ? "cuBLAS failure" : cudaGetErrorString(cudaError_t(e));
+}
+
+__device__ float warp_sum(float x) {
+  for (int d = 16; d; d /= 2)
+    x += __shfl_xor_sync(~0u, x, d);
+  return x;
+}
+__device__ float sum(float x) {
+  __shared__ float s[32];
+  int t = threadIdx.x;
+  x = warp_sum(x);
+  if (!(t % 32))
+    s[t / 32] = x;
+  __syncthreads();
+  x = warp_sum(t % 32 < blockDim.x / 32 ? s[t % 32] : 0.f);
+  __syncthreads();
+  return x;
+}
+__global__ void norm_kernel(const B *x, const float *w, B *y, bool add) {
+  int i = blockIdx.x * 2048;
+  float a = 0;
+  for (int j = threadIdx.x; j < 2048; j += 256) {
+    float v = x[i + j];
+    a += v * v;
+  }
+  float inv = rsqrtf(sum(a) / 2048 + 1e-5f);
+  for (int j = threadIdx.x; j < 2048; j += 256) {
+    B v = B(float(x[i + j]) * inv) * B(w[j]);
+    y[i + j] = add ? y[i + j] + v : v;
+  }
+}
+extern "C" void rms_norm(const B *x, const float *w, B *y, int n, int add) {
+  norm_kernel<<<n, 256, 0, stream>>>(x, w, y, add);
+}
+__device__ B q6(const U *row, int j) {
+  const U *b = row + 210 * (j / 256);
+  int k = j % 256, h = k / 128, g = k / 32 % 4, l = k % 32;
+  int lo = (b[h * 64 + (g % 2) * 32 + l] >> (g / 2 * 4)) & 15;
+  int hi = (b[128 + h * 32 + l] >> (2 * g)) & 3;
+  float d = __half2float(*reinterpret_cast<const half *>(b + 208));
+  return B(d * int(reinterpret_cast<const signed char *>(b)[192 + k / 16]) *
+           ((lo + 16 * hi) - 32));
+}
+__global__ void get_rows(const U *w, const int *ids, B *y) {
+  int i = blockIdx.x, j = threadIdx.x + 256 * blockIdx.y;
+  y[i * 2048 + j] = q6(w + ids[i] * 1680, j);
+}
+extern "C" void embed(const U *w, const int *ids, B *y, int n) {
+  get_rows<<<dim3(n, 8), 256, 0, stream>>>(w, ids, y);
+}
+// Fit the same four-level INT2 ranking table as the original QAD server.
+// Only 128 selected rows are read from the mapped Q6_K vocabulary per token.
+#include <cub/block/block_radix_sort.cuh>
+__global__ void pack(const U *w, U *codes, float *scale) {
+  int t = threadIdx.x, r = blockIdx.x;
+  float v[8], ss = 0;
+  for (int i = 0; i < 8; i++) {
+    v[i] = float(q6(w + r * 1680, t + 256 * i));
+    ss += v[i] * v[i];
+  }
+  float d = fmaxf(sqrtf(sum(ss) / 2048), 1e-12f) * .5f;
+  int q[8];
+  for (int iter = 0; iter < 3; iter++) {
+    float a = 0, b = 0;
+    for (int i = 0; i < 8; i++) {
+      q[i] = max(0, min(3, __float2int_rn((v[i] / d + 3) * .5f)));
+      float l = 2 * q[i] - 3;
+      a += v[i] * l;
+      b += l * l;
+    }
+    float sa = sum(a), sb = sum(b);
+    d = fmaxf(sa / sb, 1e-12f);
+  }
+  if (!t)
+    scale[r] = d;
+  for (int i = 0; i < 2; i++)
+    codes[r * 512 + t + i * 256] =
+        q[i] | q[i + 2] << 2 | q[i + 4] << 4 | q[i + 6] << 6;
+}
+extern "C" int vocabulary(U **out, const U *src, U *codes, float *scale) {
+  CHECK(cudaHostAlloc(out, 128000 * 1680, cudaHostAllocMapped));
+  memcpy(*out, src, 128000 * 1680);
+  pack<<<128000, 256, 0, stream>>>(*out, codes, scale);
+  return cudaStreamSynchronize(stream);
+}
+extern "C" void free_vocab(U *p) { cudaFreeHost(p); }
+__global__ void rank_rows(const U *w, const float *scale, const B *x,
+                          float *out) {
+  int r = blockIdx.x * 4 + threadIdx.x / 32;
+  float v = 0;
+  for (int j = threadIdx.x % 32; j < 512; j += 32) {
+    int q = w[r * 512 + j];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      v += float(x[j + 512 * i]) * (2 * ((q >> (2 * i)) & 3) - 3);
+  }
+  v = warp_sum(v);
+  if (!(threadIdx.x % 32))
+    out[r] = v * scale[r];
+}
+// Each group contributes its best 128. No global winner can be discarded.
+__global__ void select_rows(const float *score, const int *in, int *out,
+                            int n) {
+  using Sort = cub::BlockRadixSort<float, 128, 8, int>;
+  __shared__ typename Sort::TempStorage temp;
+  float keys[8];
+  int ids[8];
+  for (int i = 0; i < 8; i++) {
+    int j = blockIdx.x * 1024 + threadIdx.x * 8 + i;
+    ids[i] = j < n ? (in ? in[j] : j) : 0;
+    keys[i] = j < n ? score[ids[i]] : -INFINITY;
+  }
+  Sort(temp).SortDescendingBlockedToStriped(keys, ids);
+  out[blockIdx.x * 128 + threadIdx.x] = ids[0];
+}
+__global__ void rescore(const U *w, const B *x, const int *ids, float *out) {
+  int r = blockIdx.x;
+  float v = 0;
+  for (int j = threadIdx.x; j < 2048; j += 256)
+    v += float(x[j]) * float(q6(w + ids[r] * 1680, j));
+  v = sum(v);
+  if (!threadIdx.x)
+    out[r] = float(B(v));
+}
+__global__ void best(const float *s, const int *ids, int *id, int *pos, int n) {
+  int k = 0;
+  for (int i = 1; i < 128; i++)
+    if (s[i] > s[k] || (s[i] == s[k] && ids[i] < ids[k]))
+      k = i;
+  *id = ids[k];
+  *pos += n;
+}
+extern "C" void head(const U *w, const U *codes, const float *scale, const B *x,
+                     float *s, int *tmp, int *id, int *pos, int n) {
+  rank_rows<<<32000, 128, 0, stream>>>(codes, scale, x, s);
+  int *a = tmp, *b = tmp + 16000;
+  select_rows<<<125, 128, 0, stream>>>(s, nullptr, a, 128000);
+  select_rows<<<16, 128, 0, stream>>>(s, a, b, 16000);
+  select_rows<<<2, 128, 0, stream>>>(s, b, a, 2048);
+  select_rows<<<1, 128, 0, stream>>>(s, a, b, 256);
+  rescore<<<128, 256, 0, stream>>>(w, x, b, s);
+  best<<<1, 1, 0, stream>>>(s, b, id, pos, n);
+}
+__global__ void advance_kernel(int *p, int n) { *p += n; }
+extern "C" void advance(int *p, int n) {
+  advance_kernel<<<1, 1, 0, stream>>>(p, n);
+}
+
+// Separate the scale plane at load time. Each warp reads contiguous 128-byte
+// runs, with one FP16 scale shared by four adjacent lanes.
+struct alignas(8) Four {
+  B v[4];
+};
+template <bool dense>
+__global__ void project(const U *w, const B *x, B *y, int k, int rows) {
+  int row = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32;
+  const half *scales = reinterpret_cast<const half *>(w + rows * (k / 2));
+  float acc = 0;
+  for (int j = l; j < k / 8; j += 32) {
+    int offset = row * (k / 8) + j;
+    float d = __half2float(scales[offset / 4]);
+    unsigned q = reinterpret_cast<const unsigned *>(w)[offset];
+    int i = j / 4 * 8 + j % 4;
+    Four a, b;
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      a.v[t] = B(d * (int((q >> (8 * t)) & 15) - 8));
+      b.v[t] = B(d * (int((q >> (8 * t + 4)) & 15) - 8));
+    }
+    if (dense) {
+      Four *dst = reinterpret_cast<Four *>(y + row * k);
+      dst[i] = a;
+      dst[i + 4] = b;
+    } else {
+      Four u = reinterpret_cast<const Four *>(x)[i],
+           v = reinterpret_cast<const Four *>(x)[i + 4];
+#pragma unroll
+      for (int t = 0; t < 4; t++)
+        acc += float(a.v[t]) * float(u.v[t]) + float(b.v[t]) * float(v.v[t]);
+    }
+  }
+  if (!dense) {
+    acc = warp_sum(acc);
+    if (!l)
+      y[row] = B(acc);
+  }
+}
+extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
+                      int rows) {
+  if (n == 1)
+    project<false><<<rows / 4, 128, 0, stream>>>(w, x, y, k, rows);
+  else {
+    project<true><<<rows / 4, 128, 0, stream>>>(w, x, scratch, k, rows);
+    float a = 1, b = 0;
+    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &a, scratch,
+                     CUDA_R_16BF, k, x, CUDA_R_16BF, k, &b, y, CUDA_R_16BF,
+                     rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT))
+      return -1;
+  }
+  return cudaPeekAtLastError();
+}
+__global__ void silu_kernel(B *g, const B *u) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  float v = g[i];
+  g[i] = B(v / (1 + expf(-v))) * u[i];
+}
+extern "C" void silu(B *g, const B *u, int n) {
+  silu_kernel<<<30 * n, 256, 0, stream>>>(g, u);
+}
+__global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
+  int j = blockIdx.x * 128 + threadIdx.x;
+  B h[7], f[7];
+  for (int i = 0; i < 7; i++) {
+    h[i] = state[i * 2048 + j];
+    f[i] = B(w[j * 7 + i]);
+  }
+  for (int t = 0; t < n; t++) {
+    const B *p = x + t * 6144 + j;
+    for (int i = 0; i < 6; i++)
+      h[i] = h[i + 1];
+    h[6] = p[0] * p[4096];
+    float a = 0;
+    for (int i = 0; i < 7; i++)
+      a += n == 1 ? float(h[i] * f[i]) : float(h[i]) * float(f[i]);
+    y[t * 2048 + j] = p[2048] * B(a);
+  }
+  for (int i = 0; i < 7; i++)
+    state[i * 2048 + j] = h[i];
+}
+extern "C" void conv(const B *x, const float *w, B *state, B *y, int n) {
+  conv_kernel<<<16, 128, 0, stream>>>(x, w, state, y, n);
+}
+__global__ void rotary(B *q, const B *k, const B *v, const float *qw,
+                       const float *kw, B *kv, const int *pos, int cap,
+                       bool local) {
+  int t = blockIdx.y, h = blockIdx.x, j = threadIdx.x, p = *pos + t;
+  const B *x = h < 16 ? q + (t * 16 + h) * 128 : k + (t * 4 + h - 16) * 128;
+  const float *w = h < 16 ? qw : kw;
+  B *dest =
+      h < 16 ? q + (t * 16 + h) * 128 : kv + (p % cap) * 512 + (h - 16) * 128;
+  float a = x[j], b = x[j + 64], inv = rsqrtf(sum(a * a + b * b) / 128 + 1e-5f);
+  a = float(B(a * inv) * B(w[j]));
+  b = float(B(b * inv) * B(w[j + 64]));
+  float theta = (!local && j >= 32)
+                    ? 0.f
+                    : p * powf(local ? 10000.f : 1000000.f, -j / 64.f);
+  float c = float(B(cosf(theta))), s = float(B(sinf(theta)));
+  dest[j] = B(a * c - b * s);
+  dest[j + 64] = B(b * c + a * s);
+  if (h >= 16) {
+    const B *src = v + (t * 4 + h - 16) * 128;
+    dest[cap * 512 + j] = src[j];
+    dest[cap * 512 + j + 64] = src[j + 64];
+  }
+}
+// One warp accumulates a numerically stable partial softmax for a head.
+// Four warps consume the same KV rows for a group of four query heads.
+__global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
+                       int cap, bool local, int splits) {
+  int h = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32, p = *pos;
+  float x[4], a[4] = {}, m = -INFINITY, z = 0;
+  for (int j = 0; j < 4; j++)
+    x[j] = q[h * 128 + l + 32 * j];
+  for (int i = (local ? max(0, p - 255) : 0) + int(blockIdx.z); i <= p;
+       i += splits) {
+    const B *k = kv + (local ? i % cap : i) * 512 + h / 4 * 128 + l;
+    float s = 0;
+    for (int j = 0; j < 4; j++)
+      s += x[j] * float(k[32 * j]);
+    s = warp_sum(s) * 0.08838834764831845f;
+    float next = fmaxf(m, s), old = __expf(m - next), w = __expf(s - next);
+    z = z * old + w;
+    m = next;
+    for (int j = 0; j < 4; j++)
+      a[j] = a[j] * old + w * float(k[cap * 512 + 32 * j]);
+  }
+  {
+    float *r = parts + (h * splits + blockIdx.z) * 130;
+    if (!l) {
+      r[128] = m;
+      r[129] = z;
+    }
+    for (int j = 0; j < 4; j++)
+      r[l + 32 * j] = a[j];
+  }
+}
+__global__ void merge(const float *parts, const B *gate, B *y, int splits) {
+  // Compute each partition weight once and reuse it for all 128 channels.
+  __shared__ float weights[256], peak[256];
+  int h = blockIdx.x, j = threadIdx.x;
+  const float *base = parts + h * splits * 130;
+  float m = j < splits ? base[j * 130 + 128] : -INFINITY;
+  peak[j] = m;
+  for (int d = 128; d; d /= 2) {
+    __syncthreads();
+    if (j < d)
+      peak[j] = fmaxf(peak[j], peak[j + d]);
+  }
+  __syncthreads();
+  float w = __expf(m - peak[0]);
+  weights[j] = w;
+  float z = sum(j < splits ? w * base[j * 130 + 129] : 0.f);
+  if (j < 128) {
+    float a = 0;
+    for (int i = 0; i < splits; i++)
+      a += weights[i] * base[i * 130 + j];
+    y[h * 128 + j] = B(a / z) * B(1.f / (1.f + expf(-float(gate[h]))));
+  }
+}
+#include "prefill.cuh"
+extern "C" void attention(B *q, const B *k, const B *v, const B *g,
+                          const float *qw, const float *kw, B *kv, B *y,
+                          float *parts, const int *pos, int cap, int local,
+                          int n) {
+  rotary<<<dim3(20, n), 64, 0, stream>>>(q, k, v, qw, kw, kv, pos, cap, local);
+  if (n > 1) {
+    text_flash<<<dim3((n + 63) / 64, 16), 128, 0, stream>>>(q, kv, g, pos,
+                                                            local, y, n, cap);
+    return;
+  }
+  int splits = local ? 16 : min(256, max(32, cap / 64));
+  attend<<<dim3(4, 1, splits), 128, 0, stream>>>(q, kv, parts, pos, cap, local,
+                                                 splits);
+  merge<<<16, 256, 0, stream>>>(parts, g, y, splits);
+}
