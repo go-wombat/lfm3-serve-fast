@@ -28,11 +28,20 @@ modes.add_argument(
     metavar="JSONL",
     help="Train a single-pass adapter on verified Llama 405B solutions",
 )
+modes.add_argument(
+    "--corrections",
+    metavar="JSONL",
+    help="Learn checked teacher answers and prefer them over incorrect student drafts",
+)
 args = parser.parse_args()
-single = args.single or bool(args.openmath)
+corrections = args.corrections
+max_length = 768 if corrections else 256
+single = args.single or bool(args.openmath or corrections)
 hidden = args.hidden
 distill = args.distill or hidden or args.single
-if args.openmath:
+if corrections:
+    output, peak_lr = "corrected", 0.00004
+elif args.openmath:
     output, peak_lr = "openmath", 0.00004
 elif distill:
     output = "single" if single else "hidden" if hidden else "distilled"
@@ -60,21 +69,30 @@ def example(q, answer, sys=""):
 
 
 gsm = []
-for line in open(args.openmath or "gsm-train.jsonl"):
+for line in open(corrections or args.openmath or "gsm-train.jsonl"):
     r = json.loads(line)
-    e = example(
+    q = (
         r["question"]
-        + "\nShow brief calculations. End with the final number after ####.",
-        re.sub(r"<<.*?>>", "", r["answer"]),
+        + "\nShow brief calculations. End with the final number after ####."
     )
-    if len(e[0]) <= 256:
+    e = example(q, re.sub(r"<<.*?>>", "", r["answer"]))
+    if len(e[0]) > max_length:
+        continue
+    if corrections:
+        pair = [e]
+        if r.get("rejected"):
+            rejected = example(q, r["rejected"])
+            if len(rejected[0]) <= max_length:
+                pair.append(rejected)
+        gsm.append(pair)
+    else:
         gsm.append(e)
 arc = []
-if args.openmath:
+if corrections or args.openmath:
     rng.shuffle(gsm)
     valid, gsm = gsm[:48], gsm[48:]
     if len(gsm) < 2:
-        raise ValueError("Need at least 50 teacher examples fitting 256 tokens")
+        raise ValueError("Need at least 50 teacher examples within the token limit")
 else:
     for name in ["easy", "arc"]:
         for item in json.load(open("train-" + name + ".json"))["rows"][5:]:
@@ -144,13 +162,17 @@ def norm(x, w):
     return F.rms_norm(x, (x.size(-1),), eps=1e-5) * w
 
 
+positions = torch.arange(max_length, device="cuda")
+# Native local attention includes the current token and its 255 predecessors.
+distance = positions[:, None] - positions[None, :]
+window = (distance >= 0) & (distance < 256)
 angles = {}
 for local in (True, False):
     j = torch.arange(64, device="cuda")
     freq = (10000.0 if local else 1000000.0) ** (-j.float() / 64)
     if not local:
         freq[32:] = 0
-    theta = torch.outer(torch.arange(256, device="cuda"), freq)[:, None, :]
+    theta = torch.outer(positions, freq)[:, None, :]
     angles[local] = theta.cos().to(bf).float(), theta.sin().to(bf).float()
 
 
@@ -191,11 +213,14 @@ def forward(ids, teacher=False):
                     norm(heads(k), get("attn_" + k + "_norm")), i % 4 == 0
                 ).transpose(1, 2)
 
+            n = x.size(1)
+            mask = window[:n, :n] if i % 4 == 0 and n > 256 else None
             z = F.scaled_dot_product_attention(
                 qk("q"),
                 qk("k"),
                 heads("v").transpose(1, 2),
-                is_causal=True,
+                attn_mask=mask,
+                is_causal=mask is None,
                 enable_gqa=True,
             )
             z = (
@@ -224,13 +249,44 @@ def forward(ids, teacher=False):
     return norm(x, w["output_norm"]), block
 
 
-def loss(batch):
+def inputs(batch):
     n = max(len(ids) for ids, _ in batch)
     x = torch.tensor([ids + [0] * (n - len(ids)) for ids, _ in batch], device="cuda")
     mask = torch.tensor(
         [[start <= j < len(ids) for j in range(1, n)] for ids, start in batch],
         device="cuda",
     )
+    return x, mask
+
+
+def correction_loss(pair):
+    """Fit the verified solution. For wrong drafts add a DPO loss against frozen LFM3."""
+    x, mask = inputs(pair)
+
+    def logp(reference):
+        h, _ = forward(x[:, :-1], teacher=reference)
+        logits = F.linear(h[mask], w["token_embd"]).float()
+        token_logp = -F.cross_entropy(logits, x[:, 1:][mask], reduction="none")
+        return (
+            torch.zeros_like(mask, dtype=torch.float)
+            .masked_scatter(mask, token_logp)
+            .sum(1)
+        )
+
+    if len(pair) == 2:
+        with torch.no_grad():
+            base = logp(True)
+    student = logp(False)
+    supervised = -student[0] / mask[0].sum()
+    if len(pair) == 1:
+        return supervised
+    gain = student - base
+    return supervised - 0.2 * F.logsigmoid(0.05 * (gain[0] - gain[1]))
+
+
+def loss(batch):
+    x, mask = inputs(batch)
+    n = x.size(1)
     h, block = forward(x[:, :-1])
     vocab = w["token_embd"]
     ce = F.cross_entropy(F.linear(h[mask], vocab).float(), x[:, 1:][mask])
@@ -278,6 +334,19 @@ start = time.time()
 steps = 3000 if distill else 320
 if args.openmath:
     steps = min(3000, len(gsm) // 2)
+if corrections:
+    print(
+        "training questions",
+        len(gsm),
+        "with rejected drafts",
+        sum(len(p) == 2 for p in gsm),
+    )
+    schedule = gsm + rng.sample(gsm, len(gsm))
+    steps = len(schedule)
+interval = len(gsm) if corrections else (250 if distill or single else 40)
+checkpoints = set(range(0, steps + 1, interval)) | {steps}
+if not corrections:
+    checkpoints.add(320)
 for step in range(steps + 1):
     if step:
         opt.zero_grad(set_to_none=True)
@@ -288,12 +357,14 @@ for step in range(steps + 1):
         )
         if hidden:
             opt.param_groups[1]["lr"] = 50 * opt.param_groups[0]["lr"]
-        if args.openmath:
+        if corrections:
+            batch = schedule[step - 1]
+        elif args.openmath:
             batch = gsm[2 * step - 2 : 2 * step]
         else:
             pool = arc if step % 8 == 0 else orca if distill and step % 2 else gsm
             batch = rng.sample(pool, 2 if distill else 4)
-        l = loss(batch)
+        l = correction_loss(batch) if corrections else loss(batch)
         l.backward()
         torch.nn.utils.clip_grad_norm_(
             list(params.values()) + ([mix_logit] if hidden else []),
@@ -303,15 +374,23 @@ for step in range(steps + 1):
         opt.step()
         if step % 10 == 0:
             print(step, round(l.item(), 4), round(time.time() - start, 1))
-    if step % (250 if distill or single else 40) == 0 or step in (320, steps):
+    if step in checkpoints:
         with torch.no_grad():
-            scores = [loss(valid[j : j + 4]).item() for j in range(0, 48, 4)]
+            scores = (
+                [correction_loss(pair).item() for pair in valid]
+                if corrections
+                else [loss(valid[j : j + 4]).item() for j in range(0, 48, 4)]
+            )
         score = sum(scores) / len(scores)
         print(
             "validation",
             step,
             score,
-            *([] if args.openmath else [sum(scores[:8]) / 8, sum(scores[8:]) / 4]),
+            *(
+                []
+                if args.openmath or corrections
+                else [sum(scores[:8]) / 8, sum(scores[8:]) / 4]
+            ),
             "peak MiB",
             torch.cuda.max_memory_allocated() // 2**20,
         )
@@ -320,6 +399,8 @@ for step in range(steps + 1):
             "model": "LFM3-1.7B-QAD-Q4_0",
             "loop": "none" if single else "8-11 x2 scale 0.5",
         }
+        if corrections:
+            meta["teacher"] = "deepseek/deepseek-v4-pro"
         if args.openmath:
             meta["teacher"] = "Llama-3.1-405B-Instruct via NVIDIA OpenMathInstruct-2"
         if hidden:

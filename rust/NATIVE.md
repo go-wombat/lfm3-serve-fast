@@ -50,6 +50,31 @@ The extractor keeps the shortest matching solution per original question, checks
 
 The best checkpoint was the last step (2,972). It scored 75/100 on GSM8K, 83/100 on ARC Easy and 69/100 on ARC Challenge with repeated labels accepted. Mean math response length fell from 175 to 146 tokens and mean latency fell from 759 to 657 ms. Decode ran at 228 tok/s. The run changed the data and training objective together. Keep the default for accuracy.
 
+### DeepSeek V4 Pro corrections
+
+Run `python train_loop.py --corrections corrections.jsonl` and load the selected checkpoint with `--adapter /native/corrected.safetensors`.
+
+Each JSON line contains a training question, the teacher's answer and an optional rejected draft. Use keys `question`, `answer` and `rejected`. The trainer adds the same GSM8K prompt suffix as the evaluation harness.
+
+The base model drafted answers once. DeepSeek received each draft, the question and the reference number. We kept completed solutions whose final number matched the reference. This checks the result only. For incorrect drafts we added [DPO](https://arxiv.org/abs/2305.18290) against the frozen base, with beta 0.05 and loss weight 0.2. Every example also contributes answer cross-entropy.
+
+The rank-64 adapter trains for two epochs and selects the lowest loss on 48 held-out questions. Sequences can use 768 tokens, with the same 256-token local attention window as native inference. No teacher or external API is needed at inference.
+
+OpenRouter reported $1.0313 for 480 drafts and 129 retries. Of 453 accepted solutions, 405 went into training, including 83 pairs with incorrect drafts. Step 810 won on validation. The teacher saw training questions only.
+
+| Metric | Default | Corrected |
+|---|---:|---:|
+| GSM8K rows 900–999 | 80/100 | 79/100 |
+| GSM8K rows 1100–1199 | 81/100 | 80/100 |
+| Answers with the requested numeric ending | 187/200 | 198/200 |
+| Mean generated tokens | 185 | 138 |
+| Mean answer time | 799 ms | 620 ms |
+| P95 answer time | 2,163 ms | 1,078 ms |
+| Decode at 1K | 247 tok/s | 232 tok/s |
+| ARC Easy / Challenge, repeated labels accepted | 85 / 71 | 83 / 69 |
+
+Both GSM8K sets used greedy decoding with a 512-token limit. The adapter fixed 14 errors and lost 16 correct answers. Keep it optional for shorter math responses.
+
 ## Layer looping
 
 Start the engine with `--layer-loop` to run layers 8–11 twice for every request. Omit the flag for ordinary inference. The HTTP API stays unchanged.
