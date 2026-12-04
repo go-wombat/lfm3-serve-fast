@@ -17,11 +17,11 @@ The server supports /health, /v1/models and /v1/chat/completions with greedy dec
 
 ## Memory
 
-Q4 weights stay on the GPU. Prefill expands one projection at a time into reusable BF16 scratch space. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in pinned RAM.
+Q4 weights stay on the GPU. For up to 32 tokens, Tensor Cores consume Q4 weights unpacked directly into BF16 registers. Larger chunks expand one projection at a time and release temporary buffers after prefill. Decode reads packed weights directly. INT2 ranking selects 128 candidates for rescoring from the original Q6_K vocabulary in pinned RAM.
 
 The cache grows in 1,024-token increments and shrinks when a request needs less than half its capacity. Matching prompt chunks reuse global KV rows and a snapshot of the sliding windows and convolution history.
 
-On RTX PRO 2000, short requests used 1,286 MiB VRAM and 783 MiB host PSS. The previous Python server reserved two full windows and used 7,032 MiB VRAM and about 2,080 MiB PSS. A repeated document took 185 ms after 4.215 s on the first request, with identical output.
+On RTX PRO 2000, short requests used 1,216 MiB VRAM and about 787 MiB host PSS. The previous Python server reserved two full windows and used 7,032 MiB VRAM and about 2,080 MiB PSS. A repeated document took 185 ms after 4.215 s on the first request, with identical output.
 
 ## Single request
 
@@ -29,11 +29,15 @@ The native measurements use local streaming HTTP, repeated project notes and 65 
 
 | Input | First output | Rust tok/s | Previous Python tok/s |
 |---:|---:|---:|---:|
-| 1,024 | 114 ms | 208 | 232 |
-| 8,192 | 818 ms | 189 | 220 |
-| 32,768 | 3.72 s | 152 | 176 |
-| 131,007 | 22.20 s | 86 | — |
+| 1,024 | 114 ms | 215 | 232 |
+| 8,192 | 815 ms | 195 | 220 |
+| 32,768 | 3.70 s | 155 | 176 |
+| 131,007 (first native build) | 22.20 s | 86 | — |
 
-Four of eight short responses matched verbatim. Both servers made arithmetic mistakes. The native response repeated Paris once. The amount and invoice number matched with different Markdown formatting. Streaming and a Madrid weather tool call worked.
+On a 30-token invoice prompt, median warm HTTP time for one output token fell from 18.63 to 13.47 ms. All eight short responses matched the previous native build. Specializing Q4 projections for the two input widths and staging selected Q6 rows in shared memory improved decode. Grouping sibling projections saved less than 1%. Reading four KV rows ahead slowed 32K decode from 155 to 146 tokens/s. Both experiments were dropped.
+
+## Output comparison
+
+With the same QAD weights, Python BF16 prefill and Rust agreed on seven of eight answers after removing special tags. The remaining difference was Python code wording. Changing only Python prefill to FP8 changed invoice formatting and the Spanish capital answer. Both precisions produced the wrong arithmetic answer and repeated Paris around a closing thinking tag. Streaming and a Madrid weather tool call worked.
 
 The causal prompt kernel adapts [d1 text attention](https://github.com/go-wombat/d1-serve-fast/blob/main/rust/text.cu) for a sliding KV ring. See LICENSE.d1. Related work includes [FlashAttention](https://arxiv.org/abs/2205.14135), [HiRE](https://arxiv.org/abs/2402.09360) and [PowerInfer](https://arxiv.org/abs/2312.12456).

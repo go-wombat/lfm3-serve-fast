@@ -170,9 +170,15 @@ __global__ void select_rows(const float *score, const int *in, int *out,
 }
 __global__ void rescore(const U *w, const B *x, const int *ids, float *out) {
   int r = blockIdx.x;
+  // Fetch each mapped vocabulary row once over PCIe, in aligned bursts.
+  __shared__ uint4 row[105];
+  if (threadIdx.x < 105)
+    row[threadIdx.x] =
+        reinterpret_cast<const uint4 *>(w)[ids[r] * 105 + threadIdx.x];
+  __syncthreads();
   float v = 0;
   for (int j = threadIdx.x; j < 2048; j += 256)
-    v += float(x[j]) * float(q6(w + ids[r] * 1680, j));
+    v += float(x[j]) * float(q6(reinterpret_cast<const U *>(row), j));
   v = sum(v);
   if (!threadIdx.x)
     out[r] = float(B(v));
@@ -206,11 +212,13 @@ extern "C" void advance(int *p, int n) {
 struct alignas(8) Four {
   B v[4];
 };
-template <bool dense>
-__global__ void project(const U *w, const B *x, B *y, int k, int rows) {
+template <bool dense, int k>
+__global__ void project(const U *__restrict__ w, const B *__restrict__ x,
+                        B *__restrict__ y, int rows) {
   int row = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32;
   const half *scales = reinterpret_cast<const half *>(w + rows * (k / 2));
   float acc = 0;
+#pragma unroll 2
   for (int j = l; j < k / 8; j += 32) {
     int offset = row * (k / 8) + j;
     float d = __half2float(scales[offset / 4]);
@@ -240,12 +248,69 @@ __global__ void project(const U *w, const B *x, B *y, int k, int rows) {
       y[row] = B(acc);
   }
 }
+#include "prefill.cuh"
+// One warp projects 16 output rows for up to 32 prompt tokens. Unpack each
+// Q4 block directly into two BF16 MMA operands, without a dense weight copy.
+__global__ void short_prompt(const U *w, const B *x, B *y, int n, int k,
+                             int rows) {
+  int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+  int row = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + g;
+  if (row >= rows)
+    return;
+  const half *scales = reinterpret_cast<const half *>(w + rows * k / 2);
+  float acc[4][4] = {};
+  for (int base = 0; base < k; base += 32) {
+    unsigned low[4], high[4];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      int block = ((row + 8 * r) * k + base) / 32;
+      float d = __half2float(scales[block]);
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        unsigned v =
+            reinterpret_cast<const unsigned short *>(w)[block * 8 + t + 4 * j];
+        low[r + 2 * j] =
+            bf16x2(d * (int(v & 15) - 8), d * (int((v >> 8) & 15) - 8));
+        high[r + 2 * j] =
+            bf16x2(d * (int((v >> 4) & 15) - 8), d * (int(v >> 12) - 8));
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const unsigned *p = reinterpret_cast<const unsigned *>(
+                              x + min(g + 8 * j, n - 1) * k + base) +
+                          t;
+      mma16816(acc[j], low, p[0], p[4]);
+      mma16816(acc[j], high, p[8], p[12]);
+    }
+  }
+  for (int j = 0; j < 4; j++)
+    for (int i = 0; i < 4; i++) {
+      int token = j * 8 + 2 * t + i % 2;
+      if (token < n)
+        y[token * rows + row + 8 * (i / 2)] = B(acc[j][i]);
+    }
+}
+// Decode uses partial attention sums. Only larger prompts expand a Q4 matrix.
+constexpr int short_limit = 32;
+extern "C" size_t scratch_bytes(int n) {
+  return n <= short_limit ? 16 * 256 * 130 * sizeof(float)
+                          : 2048 * 7680 * sizeof(B);
+}
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows) {
-  if (n == 1)
-    project<false><<<rows / 4, 128, 0, stream>>>(w, x, y, k, rows);
+  if (n == 1) {
+    if (k == 2048)
+      project<false, 2048><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
+    else
+      project<false, 7680><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
+  } else if (n <= short_limit)
+    short_prompt<<<(rows + 63) / 64, 128, 0, stream>>>(w, x, y, n, k, rows);
   else {
-    project<true><<<rows / 4, 128, 0, stream>>>(w, x, scratch, k, rows);
+    if (k == 2048)
+      project<true, 2048><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
+    else
+      project<true, 7680><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
     float a = 1, b = 0;
     if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &a, scratch,
                      CUDA_R_16BF, k, x, CUDA_R_16BF, k, &b, y, CUDA_R_16BF,
@@ -362,7 +427,7 @@ __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
     y[h * 128 + j] = B(a / z) * B(1.f / (1.f + expf(-float(gate[h]))));
   }
 }
-#include "prefill.cuh"
+
 extern "C" void attention(B *q, const B *k, const B *v, const B *g,
                           const float *qw, const float *kw, B *kv, B *y,
                           float *parts, const int *pos, int cap, int local,

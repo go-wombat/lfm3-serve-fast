@@ -20,6 +20,7 @@ extern "C" {
     fn error_text(e: i32) -> *const c_char;
     fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
     fn embed(w: P, ids: P, y: P, n: i32);
+    fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
     fn silu(g: P, u: P, n: i32);
     fn conv(x: P, w: P, state: P, y: P, n: i32);
@@ -174,6 +175,33 @@ struct Cache {
     states: Vec<Buf>,
     capacity: usize,
 }
+// The decode graph owns stable addresses. Larger prompt buffers live only
+// through prefill and never become part of the captured graph.
+struct Workspace {
+    x: Buf,
+    y: Buf,
+    z: Buf,
+    a: Buf,
+    b: Buf,
+    v: Buf,
+    g: Buf,
+    scratch: Buf,
+}
+impl Workspace {
+    fn new(n: usize) -> Result<Self> {
+        let rows = |width| Buf::new(n * width * 2);
+        Ok(Self {
+            x: rows(2048)?,
+            y: rows(2048)?,
+            z: rows(2048)?,
+            a: rows(7680)?,
+            b: rows(7680)?,
+            v: rows(512)?,
+            g: rows(16)?,
+            scratch: Buf::new(unsafe { scratch_bytes(n as i32) })?,
+        })
+    }
+}
 pub struct Engine {
     cache: Cache,
     layers: Vec<Layer>,
@@ -183,14 +211,7 @@ pub struct Engine {
     last: Buf,
     ids: Buf,
     pos: Buf,
-    x: Buf,
-    y: Buf,
-    z: Buf,
-    a: Buf,
-    b: Buf,
-    v: Buf,
-    g: Buf,
-    scratch: Buf,
+    decode: Workspace,
     scores: Buf,
 }
 impl Engine {
@@ -203,7 +224,7 @@ impl Engine {
         let mut ptr = null_mut();
         let bytes = f.tensor("token_embd", &[2048, 128000], 14)?;
         check(unsafe { vocabulary(&mut ptr, bytes.as_ptr(), codes.0, scale.0) })?;
-        let rows = |width| Buf::new(CHUNK * width * 2);
+
         Ok(Self {
             cache: Cache::default(),
             layers,
@@ -213,14 +234,7 @@ impl Engine {
             last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,
             ids: Buf::new(CHUNK * 4)?,
             pos: Buf::new(4)?,
-            x: rows(2048)?,
-            y: rows(2048)?,
-            z: rows(2048)?,
-            a: rows(7680)?,
-            b: rows(7680)?,
-            v: rows(512)?,
-            g: rows(16)?,
-            scratch: Buf::new(2048 * 7680 * 2)?,
+            decode: Workspace::new(32)?,
             scores: Buf::new(128000 * 4)?,
         })
     }
@@ -249,7 +263,7 @@ impl Engine {
             self.cache.capacity = capacity;
             unsafe {
                 check(begin_graph())?;
-                self.forward(1, true)?;
+                self.forward(&self.decode, 1, true)?;
                 let mut g = null_mut();
                 check(end_graph(&mut g))?;
                 self.cache.graph = Some(Graph(g));
@@ -279,10 +293,10 @@ impl Engine {
         }
         Ok(())
     }
-    unsafe fn forward(&self, n: i32, final_chunk: bool) -> Result<()> {
-        let (x, y, z, a, b) = (self.x.0, self.y.0, self.z.0, self.a.0, self.b.0);
+    unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
+        let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         let proj = |w: &Buf, input, out, k, rows| {
-            check(linear(w.0, input, out, self.scratch.0, n, k, rows))
+            check(linear(w.0, input, out, work.scratch.0, n, k, rows))
         };
         embed(self.vocab.0, self.ids.0, x, n);
         for (l, state) in self.layers.iter().zip(&self.cache.states) {
@@ -309,18 +323,18 @@ impl Engine {
                 } => {
                     proj(q, y, a, 2048, 2048)?;
                     proj(k, y, b, 2048, 512)?;
-                    proj(v, y, self.v.0, 2048, 512)?;
-                    proj(g, y, self.g.0, 2048, 16)?;
+                    proj(v, y, work.v.0, 2048, 512)?;
+                    proj(g, y, work.g.0, 2048, 16)?;
                     attention(
                         a,
                         b,
-                        self.v.0,
-                        self.g.0,
+                        work.v.0,
+                        work.g.0,
                         qw.0,
                         kw.0,
                         state.0,
                         z,
-                        self.scratch.0,
+                        work.scratch.0,
                         self.pos.0,
                         if *local {
                             RING as i32
@@ -349,7 +363,7 @@ impl Engine {
                 self.scale.0,
                 y,
                 self.scores.0,
-                self.scratch.0,
+                work.scratch.0,
                 self.ids.0,
                 self.pos.0,
                 n,
@@ -388,11 +402,21 @@ impl Engine {
             }
         }
         let boundary = (ids.len() - 1) / CHUNK * CHUNK;
+        let rows = (ids.len() - offset).min(CHUNK);
+        let prompt = if rows > 32 {
+            Some(Workspace::new(rows)?)
+        } else {
+            None
+        };
         let mut chunks = ids[offset..].chunks(CHUNK).peekable();
         while let Some(chunk) = chunks.next() {
             unsafe {
                 check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
-                self.forward(chunk.len() as i32, chunks.peek().is_none())?;
+                self.forward(
+                    prompt.as_ref().unwrap_or(&self.decode),
+                    chunk.len() as i32,
+                    chunks.peek().is_none(),
+                )?;
             }
             offset += chunk.len();
             if offset == boundary {
@@ -400,6 +424,7 @@ impl Engine {
                 self.cache.prefix = ids[..offset].to_vec();
             }
         }
+        drop(prompt);
         for i in 0..limit {
             if i != 0 {
                 check(unsafe { replay(self.cache.graph.as_ref().unwrap().0) })?
