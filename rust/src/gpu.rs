@@ -225,10 +225,14 @@ const WINDOW: usize = 256;
 const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
 #[derive(Default)]
-struct Cache {
-    lazy: bool,
+struct Checkpoint {
     prefix: Vec<u32>,
     saved: Vec<Buf>,
+}
+#[derive(Default)]
+struct Cache {
+    lazy: bool,
+    checkpoints: [Checkpoint; 2],
     graph: Option<Graph>,
     states: Vec<Buf>,
     capacity: usize,
@@ -382,27 +386,33 @@ impl Engine {
         self.pos.zero()
     }
     // Global KV rows survive decode. Only the convolution history and sliding
-    // rings need a snapshot at the last complete, non-final prompt chunk.
-    fn snapshot(&mut self, offset: usize, restore: bool) -> Result<()> {
+    // rings need a snapshot. A window can wrap across the end of the ring.
+    fn snapshot(&mut self, slot: usize, offset: usize, restore: bool) -> Result<()> {
+        let buffers = &mut self.cache.checkpoints[slot].saved;
         let mut index = 0;
         for (layer, state) in self.layers.iter().zip(&self.cache.states) {
-            // Chunk boundaries and the ring are window-aligned, so the last
-            // window is contiguous in each of the separate K and V planes.
             let (planes, bytes, start) = match layer.op {
                 Op::Att { local: false, .. } => continue,
                 Op::Att { local: true, .. } => (2, WINDOW * 1024, (offset - WINDOW) % RING * 1024),
                 Op::Conv { .. } => (1, state.1, 0),
             };
-            if index == self.cache.saved.len() {
-                self.cache.saved.push(Buf::new(planes * bytes)?)
+            if index == buffers.len() {
+                buffers.push(Buf::new(planes * bytes)?)
             }
-            let saved = &self.cache.saved[index];
+            let saved = &buffers[index];
             for plane in 0..planes {
-                unsafe {
-                    let live = state.0.byte_add(plane * state.1 / planes + start);
-                    let copy = saved.0.byte_add(plane * bytes);
-                    let (dst, src) = if restore { (live, copy) } else { (copy, live) };
-                    check(copy_state(dst, src, bytes))?;
+                let stride = state.1 / planes;
+                let first = bytes.min(stride - start);
+                for (ring, packed, size) in [(start, 0, first), (0, first, bytes - first)] {
+                    if size == 0 {
+                        continue;
+                    }
+                    unsafe {
+                        let live = state.0.byte_add(plane * stride + ring);
+                        let copy = saved.0.byte_add(plane * bytes + packed);
+                        let (dst, src) = if restore { (live, copy) } else { (copy, live) };
+                        check(copy_state(dst, src, size))?;
+                    }
                 }
             }
             index += 1;
@@ -540,20 +550,24 @@ impl Engine {
             return Err("invalid tokens or limit".into());
         }
         self.prepare(ids.len() + limit - 1, ids.len())?;
-        // A shorter prompt can release pages containing the previous prefix.
-        if self.cache.prefix.len() >= ids.len() {
-            self.cache.prefix.clear();
+        let mut hit = None;
+        let mut offset = 0;
+        for (slot, checkpoint) in self.cache.checkpoints.iter_mut().enumerate() {
+            let n = checkpoint.prefix.len();
+            if n >= ids.len() || !ids.starts_with(&checkpoint.prefix) {
+                checkpoint.prefix.clear();
+            } else if n > offset {
+                offset = n;
+                hit = Some(slot);
+            }
         }
         for state in &mut self.cache.states {
             state.resize_kv(ids.len())?;
         }
-        let mut offset = self.cache.prefix.len();
-        if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
-            self.snapshot(offset, true)?;
+        if let Some(slot) = hit {
+            self.snapshot(slot, offset, true)?;
             unsafe { advance(self.pos.0, offset as i32) }
         } else {
-            offset = 0;
-            self.cache.prefix.clear();
             for (l, b) in self.layers.iter().zip(&self.cache.states) {
                 if matches!(l.op, Op::Conv { .. }) {
                     b.zero()?
@@ -561,26 +575,39 @@ impl Engine {
             }
         }
         let boundary = (ids.len() - 1) / CHUNK * CHUNK;
+        // Keep the full-chunk fallback when a new question changes the tail.
+        // A 64-token stride leaves 24 to 87 tokens for the question and template.
+        let tail = (ids.len().saturating_sub(24) / 64 * 64).max(boundary);
         let rows = (ids.len() - offset).min(CHUNK);
         let prompt = if rows > 32 {
             Some(Workspace::new(rows)?)
         } else {
             None
         };
-        let mut chunks = ids[offset..].chunks(CHUNK).peekable();
-        while let Some(chunk) = chunks.next() {
+        while offset < ids.len() {
+            let mut end = (offset + CHUNK).min(ids.len());
+            if offset < boundary {
+                end = end.min(boundary);
+            } else if boundary > 0 && offset < tail {
+                end = tail;
+            }
+            let chunk = &ids[offset..end];
             unsafe {
                 check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
                 self.forward(
                     prompt.as_ref().unwrap_or(&self.decode),
                     chunk.len() as i32,
-                    chunks.peek().is_none(),
+                    end == ids.len(),
                 )?;
             }
-            offset += chunk.len();
-            if offset == boundary {
-                self.snapshot(offset, false)?;
-                self.cache.prefix = ids[..offset].to_vec();
+            offset = end;
+            if boundary > 0 && (offset == boundary || offset == tail) {
+                let slot = usize::from(offset != boundary);
+                self.cache.checkpoints[slot].prefix.clear();
+                self.snapshot(slot, offset, false)?;
+                self.cache.checkpoints[slot]
+                    .prefix
+                    .extend_from_slice(&ids[..offset]);
             }
         }
         drop(prompt);
