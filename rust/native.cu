@@ -261,9 +261,10 @@ struct alignas(8) Four {
   B v[4];
 };
 template <bool dense, int k>
-__global__ void project(const U *__restrict__ w, const B *__restrict__ x,
-                        B *__restrict__ y, int rows) {
-  int row = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32;
+__device__ __forceinline__ void project_row(const U *__restrict__ w,
+                                            const B *__restrict__ x,
+                                            B *__restrict__ y, int rows, int row) {
+  int l = threadIdx.x % 32;
   const half *scales = reinterpret_cast<const half *>(w + rows * (k / 2));
   float acc = 0;
 #pragma unroll 2
@@ -295,6 +296,41 @@ __global__ void project(const U *__restrict__ w, const B *__restrict__ x,
     if (!l)
       y[row] = B(acc);
   }
+}
+template <bool dense, int k>
+__global__ void project(const U *w, const B *x, B *y, int rows) {
+  project_row<dense, k>(w, x, y, rows, blockIdx.x * 4 + threadIdx.x / 32);
+}
+
+// All four decode projections read the same token. Assign whole blocks to
+// each matrix and keep the original per-row reduction order.
+__global__ void qkvg(const U *q, const U *k, const U *v, const U *g,
+                     const B *x, B *a, B *b, B *value, B *gate) {
+  int row = blockIdx.x * 4 + threadIdx.x / 32;
+  const U *w = q;
+  B *y = a;
+  int rows = 2048;
+  if (row >= 3072) {
+    w = g;
+    y = gate;
+    rows = 16;
+    row -= 3072;
+  } else if (row >= 2560) {
+    w = v;
+    y = value;
+    rows = 512;
+    row -= 2560;
+  } else if (row >= 2048) {
+    w = k;
+    y = b;
+    rows = 512;
+    row -= 2048;
+  }
+  project_row<false, 2048>(w, x, y, rows, row);
+}
+extern "C" void project_attention(const U *q, const U *k, const U *v, const U *g,
+                                  const B *x, B *a, B *b, B *value, B *gate) {
+  qkvg<<<3088 / 4, 128, 0, stream>>>(q, k, v, g, x, a, b, value, gate);
 }
 #include "prefill.cuh"
 template <int k, int tiles = 4, bool split = false>

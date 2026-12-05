@@ -25,6 +25,7 @@ extern "C" {
     fn embed(w: P, ids: P, y: P, n: i32);
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
+    fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
     fn silu(g: P, u: P, n: i32);
     fn conv(x: P, w: P, state: P, y: P, n: i32);
     fn attention(
@@ -180,7 +181,8 @@ impl Layer {
 }
 const CHUNK: usize = 1024;
 // Preserve the previous sliding window while writing the next prompt chunk.
-const RING: usize = CHUNK + 256;
+const WINDOW: usize = 256;
+const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
 #[derive(Default)]
 struct Cache {
@@ -315,22 +317,28 @@ impl Engine {
     }
     // Global KV rows survive decode. Only the convolution history and sliding
     // rings need a snapshot at the last complete, non-final prompt chunk.
-    fn snapshot(&mut self, restore: bool) -> Result<()> {
+    fn snapshot(&mut self, offset: usize, restore: bool) -> Result<()> {
         let mut index = 0;
         for (layer, state) in self.layers.iter().zip(&self.cache.states) {
-            if matches!(layer.op, Op::Att { local: false, .. }) {
-                continue;
-            }
+            // Chunk boundaries and the ring are window-aligned, so the last
+            // window is contiguous in each of the separate K and V planes.
+            let (planes, bytes, start) = match layer.op {
+                Op::Att { local: false, .. } => continue,
+                Op::Att { local: true, .. } => (2, WINDOW * 1024, (offset - WINDOW) % RING * 1024),
+                Op::Conv { .. } => (1, state.1, 0),
+            };
             if index == self.cache.saved.len() {
-                self.cache.saved.push(Buf::new(state.1)?)
+                self.cache.saved.push(Buf::new(planes * bytes)?)
             }
             let saved = &self.cache.saved[index];
-            let (dst, src) = if restore {
-                (state, saved)
-            } else {
-                (saved, state)
-            };
-            check(unsafe { copy_state(dst.0, src.0, state.1) })?;
+            for plane in 0..planes {
+                unsafe {
+                    let live = state.0.byte_add(plane * state.1 / planes + start);
+                    let copy = saved.0.byte_add(plane * bytes);
+                    let (dst, src) = if restore { (live, copy) } else { (copy, live) };
+                    check(copy_state(dst, src, bytes))?;
+                }
+            }
             index += 1;
         }
         Ok(())
@@ -385,10 +393,14 @@ impl Engine {
                     output,
                     local,
                 } => {
-                    proj(q, y, a, 2048, 2048)?;
-                    proj(k, y, b, 2048, 512)?;
-                    proj(v, y, work.v.0, 2048, 512)?;
-                    proj(g, y, work.g.0, 2048, 16)?;
+                    if n == 1 {
+                        project_attention(q.0, k.0, v.0, g.0, y, a, b, work.v.0, work.g.0);
+                    } else {
+                        proj(q, y, a, 2048, 2048)?;
+                        proj(k, y, b, 2048, 512)?;
+                        proj(v, y, work.v.0, 2048, 512)?;
+                        proj(g, y, work.g.0, 2048, 16)?;
+                    }
                     attention(
                         a,
                         b,
@@ -464,7 +476,7 @@ impl Engine {
         self.prepare(ids.len() + limit - 1)?;
         let mut offset = self.cache.prefix.len();
         if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
-            self.snapshot(true)?;
+            self.snapshot(offset, true)?;
             unsafe { advance(self.pos.0, offset as i32) }
         } else {
             offset = 0;
@@ -494,7 +506,7 @@ impl Engine {
             }
             offset += chunk.len();
             if offset == boundary {
-                self.snapshot(false)?;
+                self.snapshot(offset, false)?;
                 self.cache.prefix = ids[..offset].to_vec();
             }
         }
