@@ -3,7 +3,7 @@ ARG DESKTOP_RUNTIME=nvidia/cuda:13.0.2-runtime-ubuntu24.04
 ARG JETSON=nvcr.io/nvidia/l4t-jetpack:r36.4.0
 ARG ARTIFACTS=build
 
-FROM rust:1.88.0-bookworm AS rust
+FROM rust:1.95.0-bookworm AS rust
 FROM ${DESKTOP_BUILD} AS build-amd64
 ENV CUDA_ARCH=portable
 FROM ${JETSON} AS build-arm64

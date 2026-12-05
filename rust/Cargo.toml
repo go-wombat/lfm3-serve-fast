@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 memmap2 = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
-tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
+fastokens = { version = "0.3.7", default-features = false }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

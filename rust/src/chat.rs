@@ -9,7 +9,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokenizers::Tokenizer;
+use fastokens::{DecodeStream, Tokenizer};
 pub(super) const MODEL: &str = "lfm3-1.7b";
 pub struct Chat {
     tok: Tokenizer,
@@ -25,7 +25,9 @@ struct Prompt {
 }
 impl Chat {
     pub fn load(model: &Path, root: &Path, looping: Option<LayerLoop>) -> Result<Self> {
-        let tok = Tokenizer::from_file(root.join("tokenizer.json"))?;
+        let tok = Tokenizer::from_file(&root.join("tokenizer.json"))?;
+        // Build lazy BPE tables before accepting the first request.
+        tok.encode("<|startoftext|><|im_start|>user\nHello<|im_end|>")?;
         let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
             .replace("{%- generation -%}", "")
             .replace("{%- endgeneration -%}", "");
@@ -94,7 +96,7 @@ impl Chat {
             }
         }
         let text=self.env.get_template("chat")?.render(context!{messages=>messages,tools=>tools,bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix;
-        let ids = self.tok.encode(text, false)?.get_ids().to_vec();
+        let ids = self.tok.encode(&text)?;
         let limit = match d
             .get("max_completion_tokens")
             .or_else(|| d.get("max_tokens"))
@@ -256,12 +258,12 @@ impl Chat {
             reason: String::new(),
             calls: vec![],
         };
-        let mut decoder = self.tok.decode_stream(false);
+        let mut decoder = DecodeStream::new(Vec::new(), false);
         let mut count = 0;
         send(json!({"role":"assistant"}))?;
         self.engine.generate(&p.ids, p.limit, |token| {
             count += 1;
-            if let Some(text) = decoder.step(token)? {
+            if let Some(text) = decoder.step(&self.tok, vec![token])? {
                 out.feed(&text, false, &p, &id, &mut send)?
             }
             Ok(true)
