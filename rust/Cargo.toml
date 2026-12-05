@@ -7,6 +7,9 @@ edition = "2021"
 memmap2 = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
-tiny_http = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["net", "rt", "sync"] }
 minijinja = { version = "2", features = ["json", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }

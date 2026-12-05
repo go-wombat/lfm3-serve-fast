@@ -1,3 +1,4 @@
+use super::http::{self, reply, Reply, Stream};
 use super::{
     gpu::{Engine, LayerLoop, LIMIT},
     Result,
@@ -5,13 +6,11 @@ use super::{
 use minijinja::{context, Environment};
 use serde_json::{json, Value};
 use std::{
-    io::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tiny_http::{Header, Request, Response, Server};
 use tokenizers::Tokenizer;
-const MODEL: &str = "lfm3-1.7b";
+pub(super) const MODEL: &str = "lfm3-1.7b";
 pub struct Chat {
     tok: Tokenizer,
     env: Environment<'static>,
@@ -211,63 +210,40 @@ impl Output {
         Ok(())
     }
 }
-fn reply(req: Request, status: u16, v: Value) -> Result<()> {
-    req.respond(
-        Response::from_string(v.to_string())
-            .with_status_code(status)
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
-    )?;
-    Ok(())
-}
-fn event(w: &mut dyn Write, data: &str) -> Result<()> {
-    let s = format!("data: {data}\n\n");
-    write!(w, "{:x}\r\n{}\r\n", s.len(), s)?;
-    w.flush()?;
-    Ok(())
-}
 impl Chat {
-    fn handle(&mut self, mut req: Request) -> Result<()> {
-        match (req.method().as_str(), req.url()) {
-            ("GET", "/health") => {
-                return reply(
-                    req,
-                    200,
-                    json!({"status":"ok","engine":"lfm3-rust","context":LIMIT,"slots":1}),
-                )
+    pub fn serve(mut self, addr: &str) -> Result<()> {
+        http::serve(addr, |d, tx| self.handle(d, tx))
+    }
+    fn handle(&mut self, d: Value, tx: Reply) -> Result<()> {
+        let p = match self.prompt(&d) {
+            Ok(p) => p,
+            Err(e) => {
+                reply(tx, 400, json!({"error":{"message":e.to_string()}}));
+                return Ok(());
             }
-            ("GET", "/v1/models") => {
-                return reply(
-                    req,
-                    200,
-                    json!({"object":"list","data":[{"id":MODEL,"object":"model","owned_by":"LiquidAI"}]}),
-                )
-            }
-            ("POST", "/v1/chat/completions") => (),
-            _ => return reply(req, 404, json!({"error":"unknown endpoint"})),
-        }
-        let parsed: Result<(Prompt, Value)> = serde_json::from_reader::<_, Value>(req.as_reader())
-            .map_err(Into::into)
-            .and_then(|d| Ok((self.prompt(&d)?, d)));
-        let (p, d) = match parsed {
-            Ok(v) => v,
-            Err(e) => return reply(req, 400, json!({"error":{"message":e.to_string()}})),
         };
+        if d["stream"] == true {
+            let stream = Stream::start(tx)?;
+            if let Err(e) = self.generate(p, &d, Some(&stream)) {
+                stream.event(&json!({"error":{"message":e.to_string()}}).to_string())?;
+            }
+            stream.event("[DONE]")
+        } else {
+            match self.generate(p, &d, None) {
+                Ok(value) => reply(tx, 200, value),
+                Err(e) => reply(tx, 500, json!({"error":{"message":e.to_string()}})),
+            }
+            Ok(())
+        }
+    }
+    fn generate(&mut self, p: Prompt, d: &Value, stream: Option<&Stream>) -> Result<Value> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let mut request = Some(req);
-        let mut stream = if d["stream"] == true {
-            let mut w = request.take().unwrap().into_writer();
-            write!(w,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-            Some(w)
-        } else {
-            None
-        };
         let chunk = |choices: Value| json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
-            if let Some(w) = stream.as_mut() {
-                event(
-                    w,
+            if let Some(w) = stream {
+                w.event(
                     &chunk(json!([{"index":0,"delta":delta,"finish_reason":null}])).to_string(),
                 )?
             }
@@ -282,27 +258,15 @@ impl Chat {
         };
         let mut decoder = self.tok.decode_stream(false);
         let mut count = 0;
-        let result = (|| -> Result<()> {
-            send(json!({"role":"assistant"}))?;
-            self.engine.generate(&p.ids, p.limit, |token| {
-                count += 1;
-                if let Some(text) = decoder.step(token)? {
-                    out.feed(&text, false, &p, &id, &mut send)?
-                }
-                Ok(true)
-            })?;
-            out.feed("", true, &p, &id, &mut send)
-        })();
-        if let Err(e) = result {
-            let err = json!({"error":{"message":e.to_string()}});
-            if let Some(mut w) = stream {
-                event(&mut w, &err.to_string())?;
-                event(&mut w, "[DONE]")?;
-                w.write_all(b"0\r\n\r\n")?;
-                return Ok(());
+        send(json!({"role":"assistant"}))?;
+        self.engine.generate(&p.ids, p.limit, |token| {
+            count += 1;
+            if let Some(text) = decoder.step(token)? {
+                out.feed(&text, false, &p, &id, &mut send)?
             }
-            return reply(request.unwrap(), 500, err);
-        }
+            Ok(true)
+        })?;
+        out.feed("", true, &p, &id, &mut send)?;
         let finish = if !out.calls.is_empty() {
             "tool_calls"
         } else if count == p.limit {
@@ -311,20 +275,14 @@ impl Chat {
             "stop"
         };
         let usage = json!({"prompt_tokens":p.ids.len(),"completion_tokens":count,"total_tokens":p.ids.len()+count});
-        if let Some(mut w) = stream {
-            event(
-                &mut w,
-                &chunk(json!([{"index":0,"delta":{},"finish_reason":finish}])).to_string(),
-            )?;
+        if let Some(w) = stream {
+            w.event(&chunk(json!([{"index":0,"delta":{},"finish_reason":finish}])).to_string())?;
             if d["stream_options"]["include_usage"] == true {
                 let mut v = chunk(json!([]));
                 v["usage"] = usage;
-                event(&mut w, &v.to_string())?
+                w.event(&v.to_string())?
             }
-            event(&mut w, "[DONE]")?;
-            w.write_all(b"0\r\n\r\n")?;
-            w.flush()?;
-            Ok(())
+            Ok(Value::Null)
         } else {
             let mut message = json!({"role":"assistant","content":out.content});
             if !out.reason.is_empty() {
@@ -333,21 +291,9 @@ impl Chat {
             if !out.calls.is_empty() {
                 message["tool_calls"] = json!(out.calls)
             }
-            reply(
-                request.unwrap(),
-                200,
+            Ok(
                 json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion","choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage}),
             )
         }
-    }
-    pub fn serve(mut self, addr: &str) -> Result<()> {
-        let server = Server::http(addr)?;
-        eprintln!("LFM3 ready on {addr}");
-        for req in server.incoming_requests() {
-            if let Err(e) = self.handle(req) {
-                eprintln!("{e}")
-            }
-        }
-        Ok(())
     }
 }

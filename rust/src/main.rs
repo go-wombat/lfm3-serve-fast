@@ -1,6 +1,7 @@
 mod chat;
 mod gguf;
 mod gpu;
+mod http;
 use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn main() -> Result<()> {
