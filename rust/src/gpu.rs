@@ -11,6 +11,10 @@ extern "C" {
     fn init() -> i32;
     fn alloc(p: *mut P, n: usize) -> i32;
     fn release(p: P);
+    fn reserve_kv(p: *mut P, bytes: usize, page: usize) -> i32;
+    fn map_kv(p: P, bytes: usize) -> i32;
+    fn unmap_kv(p: P, bytes: usize) -> i32;
+    fn free_kv(p: P, bytes: usize);
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
@@ -56,17 +60,47 @@ fn check(e: i32) -> Result<()> {
     }
     Ok(())
 }
-struct Buf(P, usize);
+// A global K or V row holds 512 BF16 values. Track each plane separately
+// so a failed mapping can be released even if only one plane grew.
+const PAGE: usize = 2 << 20;
+const PAGE_ROWS: usize = PAGE / 1024;
+struct Buf(P, usize, Option<[usize; 2]>);
 impl Buf {
     fn new(bytes: usize) -> Result<Self> {
         let mut p = null_mut();
         check(unsafe { alloc(&mut p, bytes) })?;
-        Ok(Self(p, bytes))
+        Ok(Self(p, bytes, None))
     }
     fn load(data: &[u8]) -> Result<Self> {
         let b = Self::new(data.len())?;
         check(unsafe { upload(b.0, data.as_ptr().cast(), data.len()) })?;
         Ok(b)
+    }
+    fn virtual_kv(bytes: usize) -> Result<Self> {
+        let mut p = null_mut();
+        let err = unsafe { reserve_kv(&mut p, bytes, PAGE) };
+        if err != 0 {
+            return Self::new(bytes);
+        }
+        Ok(Self(p, bytes, Some([0; 2])))
+    }
+    fn resize_kv(&mut self, rows: usize) -> Result<()> {
+        let Some(mapped) = &mut self.2 else {
+            return Ok(());
+        };
+        let need = rows.div_ceil(PAGE_ROWS);
+        for (plane, count) in mapped.iter_mut().enumerate() {
+            let base = unsafe { self.0.byte_add(plane * self.1 / 2) };
+            while *count < need {
+                check(unsafe { map_kv(base.byte_add(*count * PAGE), PAGE) })?;
+                *count += 1;
+            }
+            while *count > need {
+                check(unsafe { unmap_kv(base.byte_add((*count - 1) * PAGE), PAGE) })?;
+                *count -= 1;
+            }
+        }
+        Ok(())
     }
     fn zero(&self) -> Result<()> {
         check(unsafe { clear(self.0, self.1) })
@@ -74,7 +108,12 @@ impl Buf {
 }
 impl Drop for Buf {
     fn drop(&mut self) {
-        unsafe { release(self.0) }
+        if self.2.is_some() {
+            let _ = self.resize_kv(0);
+            unsafe { free_kv(self.0, self.1) }
+        } else {
+            unsafe { release(self.0) }
+        }
     }
 }
 struct Graph(P);
@@ -186,6 +225,7 @@ const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
 #[derive(Default)]
 struct Cache {
+    lazy: bool,
     prefix: Vec<u32>,
     saved: Vec<Buf>,
     graph: Option<Graph>,
@@ -282,13 +322,21 @@ impl Engine {
             scores: Buf::new(128000 * 4)?,
         })
     }
-    // Allocate only between requests. Captured addresses stay valid until growth.
-    pub fn prepare(&mut self, length: usize) -> Result<()> {
+    // Reserve stable addresses before capture. Physical pages can grow during replay.
+    fn prepare(&mut self, length: usize, prompt: usize) -> Result<()> {
         if !(1..=LIMIT).contains(&length) {
             return Err("context exceeds 131072 tokens".into());
         }
         let capacity = length.next_multiple_of(CHUNK);
-        if self.cache.capacity < capacity
+        // At 16K and above attention already uses the maximum split count.
+        let lazy = capacity >= 16384 && length - prompt >= 4096;
+        let capacity = if lazy {
+            capacity.next_multiple_of(PAGE_ROWS)
+        } else {
+            capacity
+        };
+        if self.cache.lazy != lazy
+            || self.cache.capacity < capacity
             || self.cache.capacity > 2 * capacity
             || self.cache.graph.is_none()
         {
@@ -297,6 +345,9 @@ impl Engine {
                 .layers
                 .iter()
                 .map(|l| {
+                    if lazy && matches!(l.op, Op::Att { local: false, .. }) {
+                        return Buf::virtual_kv(2048 * capacity);
+                    }
                     Buf::new(match l.op {
                         Op::Conv { .. } => 7 * 2048 * 2,
                         Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
@@ -305,6 +356,7 @@ impl Engine {
                 .collect::<Result<_>>()?;
             self.cache.states = states;
             self.cache.capacity = capacity;
+            self.cache.lazy = lazy;
             unsafe {
                 check(begin_graph())?;
                 self.forward(&self.decode, 1, true)?;
@@ -473,7 +525,14 @@ impl Engine {
         if ids.is_empty() || limit == 0 || limit > LIMIT || ids.iter().any(|&i| i >= 128000) {
             return Err("invalid tokens or limit".into());
         }
-        self.prepare(ids.len() + limit - 1)?;
+        self.prepare(ids.len() + limit - 1, ids.len())?;
+        // A shorter prompt can release pages containing the previous prefix.
+        if self.cache.prefix.len() >= ids.len() {
+            self.cache.prefix.clear();
+        }
+        for state in &mut self.cache.states {
+            state.resize_kv(ids.len())?;
+        }
         let mut offset = self.cache.prefix.len();
         if offset > 0 && offset < ids.len() && ids.starts_with(&self.cache.prefix) {
             self.snapshot(offset, true)?;
@@ -513,6 +572,12 @@ impl Engine {
         drop(prompt);
         for i in 0..limit {
             if i != 0 {
+                let row = ids.len() + i - 1;
+                if row % PAGE_ROWS == 0 {
+                    for state in &mut self.cache.states {
+                        state.resize_kv(row + 1)?;
+                    }
+                }
                 check(unsafe { replay(self.cache.graph.as_ref().unwrap().0) })?
             }
             let id = self.token()?;

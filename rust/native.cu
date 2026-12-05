@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <map>
 #include <optional>
 using B = __nv_bfloat16;
@@ -28,6 +29,48 @@ extern "C" int init() {
     return -1;
   return 0;
 }
+// Map equal prefixes of the K and V planes. Each page is independently
+// releasable and the virtual addresses captured by the graph never move.
+static CUmemAllocationProp device_prop() {
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  cudaGetDevice(&prop.location.id);
+  return prop;
+}
+extern "C" int reserve_kv(void **ptr, size_t bytes, size_t page) {
+  auto prop = device_prop();
+  size_t granularity;
+  if (cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+      || page % granularity)
+    return cudaErrorNotSupported;
+  CUdeviceptr p;
+  if (cuMemAddressReserve(&p, bytes, 0, 0, 0)) return cudaErrorMemoryAllocation;
+  *ptr = reinterpret_cast<void *>(p);
+  return 0;
+}
+extern "C" int map_kv(void *addr, size_t bytes) {
+  auto p = reinterpret_cast<CUdeviceptr>(addr);
+  auto prop = device_prop();
+  CUmemGenericAllocationHandle handle;
+  if (cuMemCreate(&handle, bytes, &prop, 0)) return cudaErrorMemoryAllocation;
+  auto err = cuMemMap(p, bytes, 0, handle, 0);
+  cuMemRelease(handle);
+  if (err) return cudaErrorMemoryAllocation;
+  CUmemAccessDesc access{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+  if (cuMemSetAccess(p, bytes, &access, 1)) {
+    cuMemUnmap(p, bytes);
+    return cudaErrorMemoryAllocation;
+  }
+  return 0;
+}
+extern "C" int unmap_kv(void *addr, size_t bytes) {
+  return cuMemUnmap(reinterpret_cast<CUdeviceptr>(addr), bytes) ? cudaErrorInvalidValue : 0;
+}
+extern "C" void free_kv(void *addr, size_t bytes) {
+  cuMemAddressFree(reinterpret_cast<CUdeviceptr>(addr), bytes);
+}
+
 extern "C" int alloc(void **p, size_t n) {
   CHECK(cudaMalloc(p, n));
   return 0;
