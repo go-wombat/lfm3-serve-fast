@@ -9,6 +9,7 @@ use std::{
 type P = *mut c_void;
 extern "C" {
     fn init() -> i32;
+    fn tune_decode(gate: *const P, down: *const P, count: i32, x: P, y: P) -> i32;
     fn alloc(p: *mut P, n: usize) -> i32;
     fn release(p: P);
     fn reserve_kv(p: *mut P, bytes: usize, page: usize) -> i32;
@@ -304,6 +305,19 @@ impl Engine {
                 cfg.start, cfg.end, cfg.passes, cfg.scale
             );
         }
+        let decode = Workspace::new(32)?;
+        decode.b.zero()?;
+        let gates: Vec<_> = layers.iter().map(|l| l.gate.0).collect();
+        let downs: Vec<_> = layers.iter().map(|l| l.down.0).collect();
+        check(unsafe {
+            tune_decode(
+                gates.as_ptr(),
+                downs.as_ptr(),
+                layers.len() as i32,
+                decode.b.0,
+                decode.a.0,
+            )
+        })?;
         let codes = Buf::new(128000 * 512)?;
         let scale = Buf::new(128000 * 4)?;
         let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
@@ -318,7 +332,7 @@ impl Engine {
             last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,
             ids: Buf::new(CHUNK * 4)?,
             pos: Buf::new(4)?,
-            decode: Workspace::new(32)?,
+            decode,
             scores: Buf::new(128000 * 4)?,
         })
     }

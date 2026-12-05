@@ -20,6 +20,14 @@ static cudaGraph_t graph;
       return int(e);                                                           \
   } while (0)
 extern "C" int init() {
+  int device;
+  cudaDeviceProp gpu;
+  CHECK(cudaGetDevice(&device));
+  CHECK(cudaGetDeviceProperties(&gpu, device));
+  fprintf(stderr, "LFM3 GPU %s, SM %d%d, %d SMs\n", gpu.name, gpu.major,
+          gpu.minor, gpu.multiProcessorCount);
+  if (gpu.major < 8)
+    return cudaErrorNotSupported;
   CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   auto transpose = CUBLAS_OP_T;
   if (cublasLtCreate(&blas) ||
@@ -342,7 +350,63 @@ __device__ __forceinline__ void project_row(const U *__restrict__ w,
 }
 template <bool dense, int k>
 __global__ void project(const U *w, const B *x, B *y, int rows) {
-  project_row<dense, k>(w, x, y, rows, blockIdx.x * 4 + threadIdx.x / 32);
+  project_row<dense, k>(w, x, y, rows,
+                        (blockIdx.x * blockDim.x + threadIdx.x) / 32);
+}
+
+// Time only before graph capture. Sweep real layers so the same small
+// matrix cannot stay hot in L2 across every launch.
+struct Timer {
+  cudaEvent_t start = nullptr, end = nullptr;
+  Timer() {
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+  }
+  ~Timer() {
+    if (start)
+      cudaEventDestroy(start);
+    if (end)
+      cudaEventDestroy(end);
+  }
+  template <class F> float measure(F run) {
+    float ms;
+    if (!start || !end || cudaEventRecord(start, stream) || !run() ||
+        cudaEventRecord(end, stream) || cudaEventSynchronize(end) ||
+        cudaEventElapsedTime(&ms, start, end))
+      return INFINITY;
+    return ms;
+  }
+};
+static int gate_threads = 128, down_threads = 128;
+
+template <int k, int rows>
+static int tune_rows(const U *const *weights, int count, const B *x, B *y) {
+  Timer timer;
+  float best = INFINITY;
+  int selected = 128;
+  for (int threads : {128, 64, 256}) {
+    auto run = [&]() {
+      for (int i = 0; i < count; ++i)
+        project<false, k><<<rows * 32 / threads, threads, 0, stream>>>(
+            weights[i], x, y, rows);
+      return cudaPeekAtLastError() == cudaSuccess;
+    };
+    run();
+    float ms = timer.measure(run);
+    if (ms < best * 0.99f) {
+      best = ms;
+      selected = threads;
+    }
+  }
+  return selected;
+}
+extern "C" int tune_decode(const U *const *gate, const U *const *down,
+                           int count, const B *x, B *y) {
+  gate_threads = tune_rows<2048, 7680>(gate, count, x, y);
+  down_threads = tune_rows<7680, 2048>(down, count, x, y);
+  fprintf(stderr, "Q4 threads gate/up=%d down=%d\n", gate_threads,
+          down_threads);
+  return cudaStreamSynchronize(stream);
 }
 
 // All four decode projections read the same token. Assign whole blocks to
@@ -431,12 +495,11 @@ extern "C" size_t scratch_bytes(int n) {
   // Only the smaller projections expand to BF16 for medium prompts.
   return 2048 * (n <= direct_limit ? 2048 : 7680) * sizeof(B);
 }
-// For full prompt chunks, prefer the large zero-workspace tiles measured on
-// Blackwell. Only select algorithms offered by the installed cuBLASLt.
-static const cublasLtMatmulAlgo_t *prompt_algo(int rows, int k,
-                                               cublasLtMatrixLayout_t a,
-                                               cublasLtMatrixLayout_t b,
-                                               cublasLtMatrixLayout_t c) {
+// Benchmark the installed cuBLASLt kernels once per full-chunk shape.
+// beta is zero, so each trial overwrites the same output buffer.
+static const cublasLtMatmulAlgo_t *
+prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
+            cublasLtMatrixLayout_t c, const B *w, const B *x, B *y) {
   static std::map<std::pair<int, int>, std::optional<cublasLtMatmulAlgo_t>>
       cache;
   auto [it, fresh] = cache.try_emplace({rows, k});
@@ -449,20 +512,23 @@ static const cublasLtMatmulAlgo_t *prompt_algo(int rows, int k,
         cublasLtMatmulAlgoGetHeuristic(blas, &op, a, b, c, c, &pref, 8, options,
                                        &count))
       return nullptr;
-    for (int i = 0; i < count; i++) {
-      int tile = 0;
-      size_t bytes;
+    Timer timer;
+    float best = INFINITY, alpha = 1, beta = 0;
+    for (int i = 0; i < count; ++i) {
       auto &candidate = options[i];
-      if (candidate.state || candidate.workspaceSize ||
-          cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo,
-                                               CUBLASLT_ALGO_CONFIG_TILE_ID,
-                                               &tile, sizeof(tile), &bytes))
+      if (candidate.state || candidate.workspaceSize)
         continue;
-      if (tile == CUBLASLT_MATMUL_TILE_256x128 ||
-          tile == CUBLASLT_MATMUL_TILE_128x128) {
+      auto run = [&]() {
+        return cublasLtMatmul(blas, &op, &alpha, w, a, x, b, &beta, y, c, y, c,
+                              &candidate.algo, nullptr, 0,
+                              stream) == CUBLAS_STATUS_SUCCESS;
+      };
+      if (!run())
+        continue;
+      float ms = timer.measure(run);
+      if (ms < best) {
+        best = ms;
         choice = candidate.algo;
-        if (tile == CUBLASLT_MATMUL_TILE_256x128)
-          break;
       }
     }
   }
@@ -471,10 +537,14 @@ static const cublasLtMatmulAlgo_t *prompt_algo(int rows, int k,
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows) {
   if (n == 1) {
+    int threads =
+        k == 7680 ? down_threads : (rows == 7680 ? gate_threads : 128);
     if (k == 2048)
-      project<false, 2048><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
+      project<false, 2048>
+          <<<rows * 32 / threads, threads, 0, stream>>>(w, x, y, rows);
     else
-      project<false, 7680><<<rows / 4, 128, 0, stream>>>(w, x, y, rows);
+      project<false, 7680>
+          <<<rows * 32 / threads, threads, 0, stream>>>(w, x, y, rows);
   } else if (n <= short_limit) {
     if (k == 2048)
       short_prompt<2048><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
@@ -498,7 +568,8 @@ extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
         cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, n, k) ||
         cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, rows, n, rows))
       return -1;
-    const auto *algo = n == 1024 ? prompt_algo(rows, k, &a, &b, &c) : nullptr;
+    const auto *algo =
+        n == 1024 ? prompt_algo(rows, k, &a, &b, &c, scratch, x, y) : nullptr;
     float alpha = 1, beta = 0;
     if (cublasLtMatmul(blas, &op, &alpha, scratch, &a, x, &b, &beta, y, &c, y,
                        &c, algo, nullptr, 0, stream))

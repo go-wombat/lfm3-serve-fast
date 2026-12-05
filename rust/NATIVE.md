@@ -2,16 +2,25 @@
 
 The native server reads LiquidAI LFM3-1.7B-QAD-Q4_0 directly. It needs the GGUF, tokenizer.json and chat_template.jinja. No Python model code runs.
 
-Build in the existing CUDA 13 development environment with Rust 1.88 or newer. Run from this directory.
+Build from this directory. Docker selects the desktop CUDA build on AMD64 and JetPack 6 on ARM64.
 
 ```sh
-./compile-cuda.sh
-cargo build --release --locked
-cp liblfm.so target/release/
-target/release/lfm3 /models/model.gguf /weights 127.0.0.1:8080
+docker build -t wombat/lfm3-serve-fast:current .
+docker run --rm --gpus all --network model-private \
+  -v "$PWD/model.gguf:/models/model.gguf:ro" \
+  -v "$PWD/weights:/weights:ro" wombat/lfm3-serve-fast:current
 ```
 
-Set CUDA_ARCH=sm_120 for a build without a visible GPU. Keep liblfm.so beside the executable and cuBLASLt 13 on the library path. In Docker, bind to 0.0.0.0:8080 on the private network without publishing the port.
+Use an existing private Docker network. The server listens on container port 8080. On Jetson Orin use `--runtime nvidia` in place of `--gpus all`.
+
+The desktop image includes SM 80, 86, 87, 89, 90, 100 and 120 kernels plus PTX. Orin uses SM 87 and CUDA 12.6. At startup the engine measures Q4 block sizes across the loaded layers. On the first full prompt chunk it times cuBLASLt algorithms for each matrix shape and reuses the fastest choice.
+
+To export both platforms under one tag with a multi-platform Buildx builder, run
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t wombat/lfm3-serve-fast:current --output type=oci,dest=lfm3.tar .
+```
 
 The server supports /health, /v1/models and /v1/chat/completions with greedy decoding, streaming, thinking and function calls. One request runs at a time.
 
