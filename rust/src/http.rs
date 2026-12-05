@@ -1,4 +1,4 @@
-use super::{chat::MODEL, gpu::LIMIT, Result};
+use super::Result;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming},
@@ -17,7 +17,11 @@ use tokio::sync::{mpsc, oneshot};
 
 type HttpResponse = Response<UnsyncBoxBody<Bytes, Infallible>>;
 pub type Reply = oneshot::Sender<HttpResponse>;
-type Job = (Value, Reply);
+pub enum Input {
+    Chat(Value),
+    Live(mpsc::Receiver<Result<Bytes>>, bool),
+}
+type Job = (Input, Reply);
 
 fn json_response(status: u16, value: Value) -> HttpResponse {
     Response::builder()
@@ -63,21 +67,51 @@ impl Stream {
     }
 }
 
-async fn route(req: Request<Incoming>, jobs: mpsc::Sender<Job>) -> Result<HttpResponse> {
+async fn route(
+    req: Request<Incoming>,
+    jobs: mpsc::Sender<Job>,
+    model: (&'static str, usize),
+) -> Result<HttpResponse> {
     match (req.method().as_str(), req.uri().path()) {
         ("GET", "/health") => {
             return Ok(json_response(
                 200,
-                json!({"status":"ok","engine":"lfm3-rust","context":LIMIT,"slots":1}),
+                json!({"status":"ok","engine":"lfm3-rust","context":model.1,"slots":1}),
             ))
         }
         ("GET", "/v1/models") => {
             return Ok(json_response(
                 200,
-                json!({"object":"list","data":[{"id":MODEL,"object":"model","owned_by":"LiquidAI"}]}),
+                json!({"object":"list","data":[{"id":model.0,"object":"model","owned_by":"LiquidAI"}]}),
             ))
         }
         ("POST", "/v1/chat/completions") => (),
+        ("POST", path @ ("/v1/audio/transcriptions/live" | "/v1/audio/chat"))
+            if model.0 == crate::audio::MODEL =>
+        {
+            let voice = path.ends_with("/chat");
+            let (tx, rx) = oneshot::channel();
+            let (send, recv) = mpsc::channel(8);
+            jobs.send((Input::Live(recv, voice), tx))
+                .await
+                .map_err(|_| "worker stopped")?;
+            let mut body = req.into_body();
+            tokio::spawn(async move {
+                while let Some(frame) = body.frame().await {
+                    let data = match frame {
+                        Ok(f) => match f.into_data() {
+                            Ok(b) => Ok(b),
+                            Err(_) => continue,
+                        },
+                        Err(e) => Err(e.into()),
+                    };
+                    if send.send(data).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            return Ok(rx.await?);
+        }
         _ => return Ok(json_response(404, json!({"error":"unknown endpoint"}))),
     }
     let bytes = req.into_body().collect().await?.to_bytes();
@@ -91,12 +125,18 @@ async fn route(req: Request<Incoming>, jobs: mpsc::Sender<Job>) -> Result<HttpRe
         }
     };
     let (tx, rx) = oneshot::channel();
-    jobs.send((data, tx)).await.map_err(|_| "worker stopped")?;
+    jobs.send((Input::Chat(data), tx))
+        .await
+        .map_err(|_| "worker stopped")?;
     Ok(rx.await?)
 }
 
 // Keep CUDA on its owning thread. Network I/O continues during generation.
-pub fn serve(addr: &str, mut handle: impl FnMut(Value, Reply) -> Result<()>) -> Result<()> {
+pub fn serve(
+    addr: &str,
+    model: (&'static str, usize),
+    mut handle: impl FnMut(Input, Reply) -> Result<()>,
+) -> Result<()> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -114,7 +154,7 @@ pub fn serve(addr: &str, mut handle: impl FnMut(Value, Reply) -> Result<()>) -> 
                 }
                 let jobs = jobs.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| route(req, jobs.clone()));
+                    let service = service_fn(move |req| route(req, jobs.clone(), model));
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service)
                         .await;

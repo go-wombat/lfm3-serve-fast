@@ -7,3 +7,4 @@
 !prefill.cuh
 !src/
 !dist/
+!fetch-ort.sh

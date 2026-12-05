@@ -94,6 +94,10 @@ extern "C" int copy_state(void *dst, const void *src, size_t n) {
 extern "C" int clear(void *p, size_t n) {
   return cudaMemsetAsync(p, 0, n, stream);
 }
+extern "C" int read_hidden(const void *src, void *out) {
+  CHECK(cudaMemcpyAsync(out, src, 4096, cudaMemcpyDeviceToHost, stream));
+  return cudaStreamSynchronize(stream);
+}
 extern "C" int read_id(int *src, int *out) {
   CHECK(cudaMemcpyAsync(out, src, 4, cudaMemcpyDeviceToHost, stream));
   return cudaStreamSynchronize(stream);
@@ -290,9 +294,15 @@ __global__ void best(const float *s, const int *ids, int *id, int *pos, int n) {
   *id = ids[k];
   *pos += n;
 }
+__global__ void mask_audio(float *s, int mode) {
+  s[125031] = s[125032] = -INFINITY;
+  if (mode >= 2) s[125012] = s[125015] = -INFINITY;
+  if (mode == 3) s[124900] = s[125016] = s[124895] = -INFINITY;
+}
 extern "C" void head(const U *w, const U *codes, const float *scale, const B *x,
-                     float *s, int *tmp, int *id, int *pos, int n) {
+                     float *s, int *tmp, int *id, int *pos, int n, int mask) {
   rank_rows<<<8000, 128, 0, stream>>>(codes, scale, x, s);
+  if (mask) mask_audio<<<1, 1, 0, stream>>>(s, mask);
   int *a = tmp, *b = tmp + 16000;
   select_rows<<<125, 128, 0, stream>>>(s, nullptr, a, 128000);
   select_rows<<<16, 128, 0, stream>>>(s, a, b, 16000);

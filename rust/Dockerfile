@@ -13,13 +13,14 @@ FROM build-${TARGETARCH} AS build
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
 ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:${PATH}
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs compile-cuda.sh native.cu prefill.cuh ./
+COPY Cargo.toml Cargo.lock build.rs fetch-ort.sh compile-cuda.sh native.cu prefill.cuh ./
+RUN sh fetch-ort.sh
 COPY src ./src
 RUN sh compile-cuda.sh && cargo build --release --locked \
-    && mkdir /out && cp target/release/lfm3 liblfm.so /out/
+    && mkdir /out && cp target/release/lfm3 liblfm.so libonnxruntime.so /out/
 
 # Reuse binaries compiled in a CUDA container on offline builders.
 FROM scratch AS packaged

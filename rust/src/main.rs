@@ -1,3 +1,4 @@
+mod audio;
 mod chat;
 mod gguf;
 mod gpu;

@@ -3,20 +3,23 @@ use super::{
     gpu::{Engine, LayerLoop, LIMIT},
     Result,
 };
+use crate::audio::{self, Audio, Event};
+use fastokens::{DecodeStream, Tokenizer};
 use minijinja::{context, Environment};
 use serde_json::{json, Value};
 use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use fastokens::{DecodeStream, Tokenizer};
 pub(super) const MODEL: &str = "lfm3-1.7b";
 pub struct Chat {
     tok: Tokenizer,
     env: Environment<'static>,
     engine: Engine,
+    audio: Option<Audio>,
 }
 struct Prompt {
+    audio: Option<audio::Input>,
     ids: Vec<u32>,
     limit: usize,
     tools: Vec<Value>,
@@ -44,17 +47,35 @@ impl Chat {
         );
         env.add_template_owned("chat", template)?;
         Ok(Self {
+            audio: if root.join("config.json").exists()
+                && serde_json::from_slice::<Value>(&std::fs::read(root.join("config.json"))?)?
+                    ["model_type"]
+                    == "lfm3_audio"
+            {
+                Some(Audio::load(root)?)
+            } else {
+                None
+            },
             tok,
             env,
             engine: Engine::load(model, looping)?,
         })
     }
-    fn prompt(&self, d: &Value) -> Result<Prompt> {
-        if d.get("model").is_some_and(|m| m != MODEL)
+    fn model(&self) -> (&'static str, usize) {
+        if self.audio.is_some() {
+            (audio::MODEL, audio::LIMIT)
+        } else {
+            (MODEL, LIMIT)
+        }
+    }
+    fn prompt(&mut self, d: &Value) -> Result<Prompt> {
+        let (model, context_size) = self.model();
+        if d.get("model")
+            .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
             || d.get("temperature")
                 .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
         {
-            return Err("expected lfm3-1.7b and temperature 0".into());
+            return Err(format!("expected {model} and temperature 0").into());
         }
         let mut messages = d["messages"]
             .as_array()
@@ -95,19 +116,66 @@ impl Chat {
                 ))
             }
         }
-        let text=self.env.get_template("chat")?.render(context!{messages=>messages,tools=>tools,bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix;
-        let ids = self.tok.encode(&text)?;
+        let modalities = d["modalities"].as_array();
+        let speech = modalities.is_some_and(|m| m.iter().any(|v| v == "audio"));
+        let tts = speech && !modalities.unwrap().iter().any(|v| v == "text");
+        if speech && self.audio.is_none() {
+            return Err("load LFM3-Audio-2B for speech".into());
+        }
+        let mut marker = "";
+        if speech {
+            if messages[0]["role"] != "system" {
+                let system = if tts {
+                    format!(
+                        "Perform TTS in {} using a {} voice.",
+                        d["audio"]["language"]
+                            .as_str()
+                            .unwrap_or("American English"),
+                        d["audio"]["voice"].as_str().unwrap_or("female")
+                    )
+                } else if tools.is_empty() {
+                    "Respond with interleaved text and audio.".into()
+                } else {
+                    "Respond with function calls, and interleaved text and audio.\n\nList of tools:"
+                        .into()
+                };
+                messages.insert(0, json!({"role":"system","content":system}));
+            }
+            if tools.is_empty() {
+                marker = if tts {
+                    "<|audio_start|>"
+                } else {
+                    "<|mixed_start|>"
+                };
+            }
+            let format = d["audio"]["format"]
+                .as_str()
+                .unwrap_or(if d["stream"] == true { "pcm16" } else { "wav" });
+            if format != "pcm16" && !(format == "wav" && d["stream"] != true) {
+                return Err("use pcm16 for streaming, wav or pcm16 otherwise".into());
+            }
+        } else if self.audio.is_some() && think {
+            marker = "<think>";
+        }
+        let text=self.env.get_template("chat")?.render(context!{messages=>&messages,tools=>tools,bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix+marker;
+        let mut ids = self.tok.encode(&text)?;
+        let audio = self
+            .audio
+            .as_mut()
+            .map(|a| a.input(&messages, &mut ids, speech))
+            .transpose()?;
         let limit = match d
             .get("max_completion_tokens")
             .or_else(|| d.get("max_tokens"))
         {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
-            None => 1024.min(LIMIT.saturating_sub(ids.len())),
+            None => 1024.min(context_size.saturating_sub(ids.len())),
         };
-        if ids.is_empty() || limit == 0 || limit > LIMIT.saturating_sub(ids.len()) {
+        if ids.is_empty() || limit == 0 || limit > context_size.saturating_sub(ids.len()) {
             return Err("invalid length or context exceeded".into());
         }
         Ok(Prompt {
+            audio,
             ids,
             limit,
             tools,
@@ -214,7 +282,33 @@ impl Output {
 }
 impl Chat {
     pub fn serve(mut self, addr: &str) -> Result<()> {
-        http::serve(addr, |d, tx| self.handle(d, tx))
+        http::serve(addr, self.model(), |d, tx| match d {
+            http::Input::Chat(d) => self.handle(d, tx),
+            http::Input::Live(rx, voice) => {
+                let stream = Stream::start(tx)?;
+                let mut decoder = DecodeStream::new(Vec::new(), false);
+                let result = self.audio.as_mut().ok_or("audio unavailable")?.live(
+                    &mut self.engine,
+                    &self.tok,
+                    rx,
+                    voice,
+                    |event| {
+                        let delta = match event {
+                            Event::Text(t) => match decoder.step(&self.tok, vec![t])? {
+                                Some(s) => json!({"content":s}),
+                                None => return Ok(()),
+                            },
+                            Event::Pcm(p) => json!({"audio":{"data":audio::encode(p,false)?}}),
+                        };
+                        stream.event(&json!({"choices":[{"index":0,"delta":delta}]}).to_string())
+                    },
+                );
+                if let Err(e) = result {
+                    stream.event(&json!({"error":{"message":e.to_string()}}).to_string())?;
+                }
+                stream.event("[DONE]")
+            }
+        })
     }
     fn handle(&mut self, d: Value, tx: Reply) -> Result<()> {
         let p = match self.prompt(&d) {
@@ -242,7 +336,8 @@ impl Chat {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let chunk = |choices: Value| json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":choices});
+        let model = self.model().0;
+        let chunk = |choices: Value| json!({"id":id,"created":created,"model":model,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
             if let Some(w) = stream {
                 w.event(
@@ -261,13 +356,33 @@ impl Chat {
         let mut decoder = DecodeStream::new(Vec::new(), false);
         let mut count = 0;
         send(json!({"role":"assistant"}))?;
-        self.engine.generate(&p.ids, p.limit, |token| {
-            count += 1;
-            if let Some(text) = decoder.step(&self.tok, vec![token])? {
-                out.feed(&text, false, &p, &id, &mut send)?
+        let mut pcm = vec![];
+        let mut emit = |event: Event| -> Result<()> {
+            match event {
+                Event::Text(token) => {
+                    if let Some(text) = decoder.step(&self.tok, vec![token])? {
+                        out.feed(&text, false, &p, &id, &mut send)?
+                    }
+                }
+                Event::Pcm(samples) => {
+                    if stream.is_some() {
+                        send(json!({"audio":{"data":audio::encode(samples,false)?}}))?
+                    } else {
+                        pcm.extend_from_slice(samples)
+                    }
+                }
             }
-            Ok(true)
-        })?;
+            Ok(())
+        };
+        if let (Some(a), Some(input)) = (&mut self.audio, &p.audio) {
+            count = a.generate(&mut self.engine, &p.ids, input, p.limit, &mut emit)?;
+        } else {
+            self.engine.generate(&p.ids, p.limit, |token| {
+                count += 1;
+                emit(Event::Text(token))?;
+                Ok(true)
+            })?;
+        }
         out.feed("", true, &p, &id, &mut send)?;
         let finish = if !out.calls.is_empty() {
             "tool_calls"
@@ -287,6 +402,9 @@ impl Chat {
             Ok(Value::Null)
         } else {
             let mut message = json!({"role":"assistant","content":out.content});
+            if !pcm.is_empty() {
+                message["audio"] = json!({"data":audio::encode(&pcm,d["audio"]["format"]!="pcm16")?,"transcript":out.content});
+            }
             if !out.reason.is_empty() {
                 message["reasoning_content"] = json!(out.reason)
             }
@@ -294,7 +412,7 @@ impl Chat {
                 message["tool_calls"] = json!(out.calls)
             }
             Ok(
-                json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion","choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage}),
+                json!({"id":id,"created":created,"model":model,"object":"chat.completion","choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage}),
             )
         }
     }

@@ -19,6 +19,7 @@ extern "C" {
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
+    fn read_hidden(p: P, out: *mut half::bf16) -> i32;
     fn read_id(p: P, out: *mut u32) -> i32;
     fn begin_graph() -> i32;
     fn end_graph(g: *mut P) -> i32;
@@ -49,7 +50,7 @@ extern "C" {
         n: i32,
     );
     fn pack_vocabulary(vocab: P, codes: P, scale: P) -> i32;
-    fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32);
+    fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32, mask: i32);
     fn advance(pos: P, n: i32);
 }
 fn check(e: i32) -> Result<()> {
@@ -420,8 +421,17 @@ impl Engine {
         Ok(())
     }
     unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
+        embed(self.vocab.0, self.ids.0, work.x.0, n);
+        self.layers_forward(work, n, final_chunk, 0)
+    }
+    unsafe fn layers_forward(
+        &self,
+        work: &Workspace,
+        n: i32,
+        final_chunk: bool,
+        mask: i32,
+    ) -> Result<()> {
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
-        embed(self.vocab.0, self.ids.0, x, n);
         for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
             // The final layer is a seven-tap convolution followed by token-local
             // operations. Only its last output and seven history rows survive.
@@ -529,6 +539,7 @@ impl Engine {
                 self.ids.0,
                 self.pos.0,
                 n,
+                mask,
             );
         } else {
             advance(self.pos.0, n)
@@ -627,5 +638,68 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+// Audio replaces selected embedding rows. Identical placeholder IDs can refer
+// to different recordings, so never share text prefix snapshots across turns.
+impl Engine {
+    pub fn start_audio(&mut self, length: usize) -> Result<()> {
+        self.prepare(length, length)?;
+        for checkpoint in &mut self.cache.checkpoints {
+            checkpoint.prefix.clear();
+        }
+        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
+            if matches!(layer.op, Op::Conv { .. }) {
+                state.zero()?;
+            }
+        }
+        Ok(())
+    }
+    pub fn audio_step(&self, ids: &[u32], rows: &[half::bf16], mask: i32) -> Result<u32> {
+        let mut rows = rows;
+        for chunk in ids.chunks(CHUNK) {
+            let extra = if chunk.len() > 32 {
+                Some(Workspace::new(chunk.len())?)
+            } else {
+                None
+            };
+            let w = extra.as_ref().unwrap_or(&self.decode);
+            unsafe {
+                check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
+                embed(self.vocab.0, self.ids.0, w.x.0, chunk.len() as i32);
+                let mut i = 0;
+                while i < chunk.len() {
+                    if !matches!(chunk[i], 125031 | 125032) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < chunk.len() && matches!(chunk[i], 125031 | 125032) {
+                        i += 1;
+                    }
+                    let n = (i - start) * 2048;
+                    if rows.len() < n {
+                        return Err("missing audio embeddings".into());
+                    }
+                    check(upload(
+                        w.x.0.byte_add(start * 4096),
+                        rows.as_ptr().cast(),
+                        n * 2,
+                    ))?;
+                    rows = &rows[n..];
+                }
+                self.layers_forward(w, chunk.len() as i32, true, mask)?;
+                if extra.is_some() {
+                    check(copy_state(self.decode.y.0, w.y.0, 4096))?;
+                }
+            }
+        }
+        self.token()
+    }
+    pub fn hidden(&self) -> Result<Vec<f32>> {
+        let mut h = vec![half::bf16::ZERO; 2048];
+        check(unsafe { read_hidden(self.decode.y.0, h.as_mut_ptr()) })?;
+        Ok(h.into_iter().map(f32::from).collect())
     }
 }

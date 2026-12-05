@@ -24,6 +24,35 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 The server supports /health, /v1/models and /v1/chat/completions with greedy decoding, streaming, thinking and function calls. One request runs at a time.
 
+## LFM3-Audio-2B
+
+The same image serves LiquidAI's 32K audio model. The Q4 backbone runs on CUDA. ONNX Runtime runs the audio encoder, speech head and LiquidCodec on CPU.
+
+```sh
+sh fetch-audio.sh ./audio
+docker run --rm --gpus all --network model-private \
+  -v "$PWD/audio/model.gguf:/models/model.gguf:ro" \
+  -v "$PWD/audio:/weights:ro" wombat/lfm3-serve-fast:current
+```
+
+Send this body to `POST /v1/chat/completions` for voice chat.
+
+```json
+{
+  "model": "lfm3-audio-2b",
+  "modalities": ["text", "audio"],
+  "messages": [{"role":"user","content":[
+    {"type":"input_audio","input_audio":{"format":"wav","data":"BASE64_WAV"}}
+  ]}]
+}
+```
+
+The reply contains text and a base64 WAV in `message.audio.data`. With `stream: true`, concatenate the decoded `delta.audio.data` chunks as 24 kHz mono PCM16.
+
+* For transcription, omit `modalities` and use the system prompt `Perform ASR.`. For translation, questions or tools, supply the instruction and schemas as usual.
+* For synthesis, send text with `"modalities":["audio"]` and optionally `"audio":{"language":"American English","voice":"female"}`.
+* For microphone input, stream raw 16 kHz mono PCM16 little-endian in the HTTP request body. `POST /v1/audio/transcriptions/live` returns English text as it arrives. `POST /v1/audio/chat` processes incoming speech and starts replying when the upload ends. Both return SSE.
+
 ## Single-pass LoRA
 
 Run `python train_loop.py --single` with the distillation inputs below. This trains rank-64 updates to the output and feed-forward down projections of layers 8–11. It uses the same teacher, hidden-state loss, batches and schedule as `--hidden`. All 24 layers run once.
