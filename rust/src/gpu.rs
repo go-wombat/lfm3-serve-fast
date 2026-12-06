@@ -1,5 +1,7 @@
 mod adapter;
+mod depth;
 use super::{gguf::FileMap, Result};
+pub use depth::Depth;
 use std::{
     ffi::{c_char, c_void, CStr},
     path::Path,
@@ -42,10 +44,6 @@ extern "C" {
         tmp: P,
         out: *mut i32,
     ) -> i32;
-    #[cfg(target_arch = "x86_64")]
-    fn speech_hidden(src: P, out: P) -> i32;
-    #[cfg(target_arch = "aarch64")]
-    fn read_hidden(p: P, out: *mut half::bf16) -> i32;
     fn read_id(p: P, out: *mut u32) -> i32;
     fn begin_graph() -> i32;
     fn end_graph(g: *mut P) -> i32;
@@ -693,76 +691,6 @@ pub fn audio_memory() -> Result<ort::memory::MemoryInfo> {
     )?)
 }
 
-// CUDA graph replay requires the same device addresses for the whole session.
-pub struct DepthInputs {
-    pub binding: ort::session::IoBinding,
-    hidden: ort::value::Tensor<f32>,
-    codes: ort::value::Tensor<i64>,
-    masked: ort::value::Tensor<bool>,
-    _allocator: ort::memory::Allocator,
-}
-impl DepthInputs {
-    pub fn new(session: &ort::session::Session) -> Result<Self> {
-        use ort::value::Tensor;
-        let allocator = ort::memory::Allocator::new(session, audio_memory()?)?;
-        let hidden = Tensor::new(&allocator, [1usize, 2048])?;
-        let codes = Tensor::new(&allocator, [1usize, 12])?;
-        let masked = Tensor::new(&allocator, [1usize, 12])?;
-        let mut binding = session.create_binding()?;
-        binding.bind_input(session.inputs()[0].name(), &hidden)?;
-        binding.bind_input(session.inputs()[1].name(), &codes)?;
-        binding.bind_input(session.inputs()[2].name(), &masked)?;
-        binding.bind_output(
-            session.outputs()[0].name(),
-            Tensor::<f32>::new(&allocator, [1usize, 12, 2017])?,
-        )?;
-        Ok(Self {
-            binding,
-            hidden,
-            codes,
-            masked,
-            _allocator: allocator,
-        })
-    }
-    pub fn hidden(&mut self, gpu: &Engine) -> Result<()> {
-        #[cfg(target_arch = "x86_64")]
-        check(unsafe { speech_hidden(gpu.decode.y.0, self.hidden.data_ptr_mut()) })?;
-        #[cfg(target_arch = "aarch64")]
-        self.hidden
-            .try_extract_tensor_mut::<f32>()?
-            .1
-            .copy_from_slice(&gpu.hidden()?);
-        Ok(())
-    }
-    pub fn update(&mut self, codes: &[i64; 12], masked: &[bool; 12]) -> Result<()> {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            check(upload(
-                self.codes.data_ptr_mut(),
-                codes.as_ptr().cast(),
-                std::mem::size_of_val(codes),
-            ))?;
-            check(upload(
-                self.masked.data_ptr_mut(),
-                masked.as_ptr().cast(),
-                std::mem::size_of_val(masked),
-            ))?;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.codes
-                .try_extract_tensor_mut::<i64>()?
-                .1
-                .copy_from_slice(codes);
-            self.masked
-                .try_extract_tensor_mut::<bool>()?
-                .1
-                .copy_from_slice(masked);
-        }
-        Ok(())
-    }
-}
-
 pub struct SpeechSampler {
     last: Buf,
     scratch: Buf,
@@ -774,26 +702,7 @@ impl SpeechSampler {
             scratch: Buf::new(16)?,
         })
     }
-    pub fn draw(
-        &mut self,
-        logits: &ort::value::DynValue,
-        frame: usize,
-        books: [i32; 4],
-    ) -> Result<[i32; 4]> {
-        let values = logits.downcast_ref::<ort::value::TensorValueType<f32>>()?;
-        if values.shape().num_elements() != 12 * 2017 {
-            return Err("wrong depth logits shape".into());
-        }
-        #[cfg(target_arch = "x86_64")]
-        let ptr = values.data_ptr();
-        #[cfg(target_arch = "aarch64")]
-        let copy = {
-            let b = Buf::new(12 * 2017 * 4)?;
-            check(unsafe { upload(b.0, values.data_ptr(), 12 * 2017 * 4) })?;
-            b
-        };
-        #[cfg(target_arch = "aarch64")]
-        let ptr = copy.0;
+    fn draw(&mut self, ptr: P, frame: usize, books: [i32; 4]) -> Result<[i32; 4]> {
         let u: [f32; 4] = rand::random();
         let mut out = [0; 4];
         check(unsafe {
@@ -808,16 +717,6 @@ impl SpeechSampler {
             )
         })?;
         Ok(out)
-    }
-}
-
-pub struct SpeechTable(Buf);
-impl SpeechTable {
-    pub fn load(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != 12 * 2017 * 4096 {
-            return Err("wrong speech codebook size".into());
-        }
-        Ok(Self(Buf::load(bytes)?))
     }
 }
 
@@ -876,13 +775,13 @@ impl Engine {
     }
     pub fn speech_step(
         &mut self,
-        table: &SpeechTable,
+        depth: &Depth,
         codes: &[i64; 12],
         next_is_speech: bool,
         mask: i32,
     ) -> Result<Option<u32>> {
         unsafe {
-            embed_speech((table.0).0, codes.as_ptr(), self.decode.x.0);
+            embed_speech(depth.table.0, codes.as_ptr(), self.decode.x.0);
             if next_is_speech {
                 // The depth decoder consumes the normalized hidden state directly.
                 // Skip vocabulary scoring and the host token read between audio frames.
@@ -899,12 +798,6 @@ impl Engine {
             self.layers_forward(&self.decode, 1, Output::Token(mask))?;
         }
         Ok(Some(self.token()?))
-    }
-    #[cfg(target_arch = "aarch64")]
-    fn hidden(&self) -> Result<Vec<f32>> {
-        let mut h = vec![half::bf16::ZERO; 2048];
-        check(unsafe { read_hidden(self.decode.y.0, h.as_mut_ptr()) })?;
-        Ok(h.into_iter().map(f32::from).collect())
     }
 }
 

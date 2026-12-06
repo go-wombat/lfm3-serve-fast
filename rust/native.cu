@@ -94,10 +94,6 @@ extern "C" int copy_state(void *dst, const void *src, size_t n) {
 extern "C" int clear(void *p, size_t n) {
   return cudaMemsetAsync(p, 0, n, stream);
 }
-extern "C" int read_hidden(const void *src, void *out) {
-  CHECK(cudaMemcpyAsync(out, src, 4096, cudaMemcpyDeviceToHost, stream));
-  return cudaStreamSynchronize(stream);
-}
 extern "C" int read_id(int *src, int *out) {
   CHECK(cudaMemcpyAsync(out, src, 4, cudaMemcpyDeviceToHost, stream));
   return cudaStreamSynchronize(stream);
@@ -851,13 +847,88 @@ extern "C" int sample_speech(const float *logits, int *last, int frame,
   CHECK(cudaMemcpyAsync(out, tmp, 4 * sizeof(int), cudaMemcpyDeviceToHost, stream));
   return cudaStreamSynchronize(stream);
 }
-__global__ void cast_hidden(const B *src, float *out) {
-  int i = blockIdx.x * 256 + threadIdx.x;
-  out[i] = float(src[i]);
+// LFM3-Audio depth decoder. Each row is one codebook of the same frame.
+extern "C" int depth_mm(const B *w, const B *x, B *y, int rows, int k, int n) {
+  cublasLtMatrixLayoutOpaque_t a, b, c;
+  if (cublasLtMatrixLayoutInit(&a, CUDA_R_16BF, k, rows, k) ||
+      cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, n, k) ||
+      cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, rows, n, rows))
+    return -1;
+  float alpha = 1, beta = 0;
+  return cublasLtMatmul(blas, &op, &alpha, w, &a, x, &b, &beta, y, &c, y,
+                        &c, nullptr, nullptr, 0, stream) ? -1 : 0;
 }
-extern "C" int speech_hidden(const B *src, float *out) {
-  cast_hidden<<<8, 256, 0, stream>>>(src, out);
-  return cudaStreamSynchronize(stream);
+
+__global__ void depth_input_kernel(const B *projected, const B *bias, const B *mask,
+                                   const B *books, const int *ids, B *x) {
+  int i = blockIdx.x * 256 + threadIdx.x, b = i / 1024, id = ids[b];
+  B e = id < 0 ? mask[i % 1024] : books[(b * 2017 + id) * 1024 + i % 1024];
+  x[i] = (projected[i] + bias[i]) + e;
+}
+extern "C" void depth_input(const B *p, const B *bias, const B *mask,
+                            const B *books, const int *ids, B *x) {
+  depth_input_kernel<<<48, 256, 0, stream>>>(p, bias, mask, books, ids, x);
+}
+
+__global__ void depth_norm_kernel(B *x, const B *add, const B *w, B *y, int stride) {
+  int offset = blockIdx.x * 1024;
+  float ss = 0;
+  for (int j = threadIdx.x; j < 1024; j += 256) {
+    int i = offset + j;
+    if (add) x[i] += add[i];
+    float v = x[i];
+    ss += v * v;
+  }
+  float inv = rsqrtf(sum(ss) / 1024 + 1e-5f);
+  for (int j = threadIdx.x; j < 1024; j += 256)
+    y[offset+j] = B(float(x[offset+j]) * inv) * w[blockIdx.x * stride + j];
+}
+extern "C" void depth_norm(B *x, const B *add, const B *w, B *y, int stride) {
+  depth_norm_kernel<<<12, 256, 0, stream>>>(x, add, w, y, stride);
+}
+
+__global__ void depth_rope(B *x, const B *w, int heads) {
+  int lane = threadIdx.x, i = blockIdx.x * 32 + lane;
+  float v = x[i];
+  B z = B(v * rsqrtf(warp_sum(v*v) / 32 + 1e-5f)) * w[lane];
+  float other = __shfl_xor_sync(~0u, float(z), 16);
+  float angle = (blockIdx.x / heads) * powf(1e6f, -(lane % 16) / 16.f);
+  x[i] = z * B(cosf(angle)) + B(lane < 16 ? -other : other) * B(sinf(angle));
+}
+
+__global__ void depth_attend(const B *q, const B *k, const B *v, const B *gate, B *y) {
+  int h = blockIdx.x, i = h * 32 + threadIdx.x;
+  int j = (h % 32 / 4) * 32 + threadIdx.x;
+  float hi = -INFINITY, score[12];
+  for (int t = 0; t < 12; ++t) {
+    score[t] = warp_sum(float(q[i]) * float(k[t*256+j])) * 0.1767766953f;
+    hi = fmaxf(hi, score[t]);
+  }
+  float den = 0, acc = 0;
+  for (int t = 0; t < 12; ++t) den += (score[t] = expf(score[t]-hi));
+  for (int t = 0; t < 12; ++t)
+    acc += float(B(score[t]/den)) * float(v[t*256+j]);
+  y[i] = B(acc) * B(1.f / (1.f + expf(-float(gate[h]))));
+}
+extern "C" void depth_attention(B *q, B *k, const B *v, const B *gate,
+                                const B *qw, const B *kw, B *y) {
+  depth_rope<<<384, 32, 0, stream>>>(q, qw, 32);
+  depth_rope<<<96, 32, 0, stream>>>(k, kw, 8);
+  depth_attend<<<384, 32, 0, stream>>>(q, k, v, gate, y);
+}
+extern "C" void depth_silu(B *g, const B *u) {
+  silu_kernel<<<132, 256, 0, stream>>>(g, u);
+}
+__global__ void depth_scores(const B *x, const B *books, const int *ids, float *out) {
+  int b = ids[12 + blockIdx.y], row = b * 2017 + blockIdx.x;
+  float acc = 0;
+  for (int j = threadIdx.x; j < 1024; j += 256)
+    acc += float(x[b*1024+j]) * float(books[row*1024+j]);
+  acc = sum(acc);
+  if (!threadIdx.x) out[row] = acc;
+}
+extern "C" void depth_logits(const B *x, const B *books, const int *ids, float *out) {
+  depth_scores<<<dim3(2017,4), 256, 0, stream>>>(x, books, ids, out);
 }
 
 #include <cufft.h>

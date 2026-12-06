@@ -1,11 +1,10 @@
 mod signal;
 use crate::{
-    gpu::{audio_memory, AudioRows, DepthInputs, Engine, SpeechSampler, SpeechTable},
+    gpu::{audio_memory, AudioRows, Depth, Engine, SpeechSampler},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ort::{session::Session, value::Tensor};
-use rand::seq::SliceRandom;
 use serde_json::Value;
 use std::path::Path;
 
@@ -20,10 +19,8 @@ const EOS: u32 = 124900;
 type Codes = [i64; 12];
 pub struct Audio {
     encoder: Session,
-    depth_inputs: DepthInputs,
-    depth: Session,
+    depth: Depth,
     codec: Session,
-    table: SpeechTable,
 }
 pub struct Input {
     pub rows: Vec<AudioRows>,
@@ -49,7 +46,6 @@ impl Audio {
             #[cfg(target_arch = "x86_64")]
             let mut builder = builder
                 .with_execution_providers([ort::ep::CUDA::default()
-                    .with_cuda_graph(name == "depth_decoder")
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                     .build()
                     .error_on_failure()])
@@ -60,13 +56,10 @@ impl Audio {
             let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
             Ok(builder.commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
         };
-        let depth = open("depth_decoder")?;
         Ok(Self {
             encoder: open("audio_encoder")?,
-            depth_inputs: DepthInputs::new(&depth)?,
-            depth,
+            depth: Depth::load(root)?,
             codec: open("codec_decoder")?,
-            table: SpeechTable::load(&std::fs::read(root.join("codebook.bf16"))?)?,
         })
     }
     fn features(&mut self, samples: &[f32]) -> Result<Vec<AudioRows>> {
@@ -133,28 +126,6 @@ impl Audio {
         }
         Ok(Input { rows, speech })
     }
-    fn frame(&mut self, gpu: &Engine, sampler: &mut SpeechSampler, frame: usize) -> Result<Codes> {
-        let mut rng = rand::thread_rng();
-        let mut order: [i32; 12] = std::array::from_fn(|i| i as i32);
-        order.shuffle(&mut rng);
-        let mut codes = [0i64; 12];
-        let mut masked = [true; 12];
-        self.depth_inputs.hidden(gpu)?;
-        for group in order.chunks_exact(4) {
-            self.depth_inputs.update(&codes, &masked)?;
-            let out = self.depth.run_binding(&self.depth_inputs.binding)?;
-            let drawn = sampler.draw(&out[0], frame, group.try_into()?)?;
-            for (&b, id) in group.iter().zip(drawn) {
-                let b = b as usize;
-                codes[b] = id as i64;
-                if codes[b] == 2016 {
-                    return Ok([2016; 12]);
-                }
-                masked[b] = false;
-            }
-        }
-        Ok(codes)
-    }
     fn pcm(&mut self, frames: &[Codes], sent: &mut usize, finish: bool) -> Result<Vec<i16>> {
         if frames.is_empty() {
             return Ok(vec![]);
@@ -209,7 +180,7 @@ impl Audio {
             let mut speech_codes = None;
             let alternate = mixed;
             if speaking {
-                let codes = self.frame(gpu, &mut sampler, frames.len())?;
+                let codes = self.depth.frame(gpu, &mut sampler, frames.len())?;
                 if codes[0] == 2016 {
                     mixed = false;
                     speaking = false;
@@ -247,7 +218,7 @@ impl Audio {
             if count < limit {
                 if let Some(codes) = speech_codes {
                     emit(Event::BetweenFrames(self, gpu))?;
-                    if let Some(next) = gpu.speech_step(&self.table, &codes, speaking, mask)? {
+                    if let Some(next) = gpu.speech_step(&self.depth, &codes, speaking, mask)? {
                         token = next;
                     }
                 } else {
