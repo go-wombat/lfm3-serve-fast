@@ -89,13 +89,11 @@ impl Audio {
                 continue;
             }
             let a = &part["input_audio"];
-            let raw = match a["format"].as_str().unwrap_or("wav") {
-                "wav" => false,
-                "pcm16" => true,
-                _ => return Err("expected wav or 16 kHz mono pcm16".into()),
-            };
+            if a["format"] != "wav" {
+                return Err("input_audio.format must be wav".into());
+            }
             let data = B64.decode(a["data"].as_str().ok_or("missing input_audio.data")?)?;
-            let samples = signal::read(&data, raw)?;
+            let samples = signal::read(&data, false)?;
             if samples.is_empty() || samples.len() > LIMIT * 1280 {
                 return Err("invalid audio length".into());
             }
@@ -129,7 +127,7 @@ impl Audio {
         input: &Input,
         limit: usize,
         emit: impl FnMut(Event) -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         gpu.start_audio(ids.len() + limit)?;
         let mask = if input.speech { 1 } else { 2 };
         let token = gpu.audio_step(ids, &input.rows, mask)?;
@@ -143,7 +141,7 @@ impl Audio {
         mask: i32,
         limit: usize,
         mut emit: impl FnMut(Event) -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         let mut mixed = marker == MIXED;
         let mut speaking = marker == SPEECH;
         let mut slots = 6;
@@ -212,7 +210,7 @@ impl Audio {
         if let Some(mut state) = codec {
             emit(Event::Pcm(&self.codec.pcm(&mut state, &pending, true)?))?;
         }
-        Ok(count)
+        Ok((count, frames))
     }
 }
 

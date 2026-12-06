@@ -113,6 +113,18 @@ impl Session<'_> {
             .ok_or("missing messages")?
             .clone();
         for m in &mut messages {
+            if self.audio.is_some() {
+                if !m["audio"]["id"].is_null() && m["content"].is_null() {
+                    return Err("send the audio transcript as content".into());
+                }
+                if m["content"].as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| !matches!(p["type"].as_str(), Some("text" | "input_audio")))
+                }) {
+                    return Err("unsupported input type".into());
+                }
+            }
             if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for c in calls {
                     if let Some(s) = c["function"]["arguments"].as_str() {
@@ -148,7 +160,12 @@ impl Session<'_> {
         }
         let modalities = d["modalities"].as_array();
         let speech = modalities.is_some_and(|m| m.iter().any(|v| v == "audio"));
-        let tts = speech && !modalities.unwrap().iter().any(|v| v == "text");
+        let tts = speech
+            && (!modalities.unwrap().iter().any(|v| v == "text")
+                || (messages[0]["role"] == "system"
+                    && messages[0]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Perform TTS"))));
         if speech && self.audio.is_none() {
             return Err("load LFM3-Audio-2B for speech".into());
         }
@@ -156,18 +173,11 @@ impl Session<'_> {
         if speech {
             if messages[0]["role"] != "system" {
                 let system = if tts {
-                    format!(
-                        "Perform TTS in {} using a {} voice.",
-                        d["audio"]["language"]
-                            .as_str()
-                            .unwrap_or("American English"),
-                        d["audio"]["voice"].as_str().unwrap_or("female")
-                    )
+                    "Perform TTS in American English using a female voice."
                 } else if tools.is_empty() {
-                    "Respond with interleaved text and audio.".into()
+                    "Respond with interleaved text and audio."
                 } else {
                     "Respond with function calls, and interleaved text and audio.\n\nList of tools:"
-                        .into()
                 };
                 messages.insert(0, json!({"role":"system","content":system}));
             }
@@ -181,8 +191,8 @@ impl Session<'_> {
             let format = d["audio"]["format"]
                 .as_str()
                 .unwrap_or(if d["stream"] == true { "pcm16" } else { "wav" });
-            if format != "pcm16" && !(format == "wav" && d["stream"] != true) {
-                return Err("use pcm16 for streaming, wav or pcm16 otherwise".into());
+            if !matches!(format, "pcm16" | "wav") {
+                return Err("audio.format must be wav or pcm16".into());
             }
         } else if self.audio.is_some() && think {
             marker = "<think>";
@@ -304,7 +314,11 @@ impl Output {
                 send(json!({"reasoning_content":value}))?
             } else if self.calls.is_empty() || !value.trim().is_empty() {
                 self.content.push_str(&value);
-                send(json!({"content":value}))?
+                if p.audio.as_ref().is_some_and(|a| a.speech) {
+                    send(json!({"audio":{"transcript":value}}))?
+                } else {
+                    send(json!({"content":value}))?
+                }
             }
         }
         Ok(())
@@ -397,6 +411,11 @@ impl Session<'_> {
         };
         let mut decoder = DecodeStream::new(Vec::new(), false);
         let mut count = 0;
+        let mut audio_tokens = 0;
+        let wav = d["audio"]["format"]
+            .as_str()
+            .unwrap_or(if stream.is_some() { "pcm16" } else { "wav" })
+            == "wav";
         send(json!({"role":"assistant"}))?;
         let mut pcm = vec![];
         let mut emit = |event: Event| -> Result<()> {
@@ -411,7 +430,7 @@ impl Session<'_> {
                 }
                 Event::Pcm(samples) => {
                     if stream.is_some() {
-                        send(json!({"audio":{"data":audio::encode(samples,false)?}}))?
+                        send(json!({"audio":{"data":audio::encode(samples,wav)?}}))?
                     } else {
                         pcm.extend_from_slice(samples)
                     }
@@ -420,7 +439,7 @@ impl Session<'_> {
             Ok(())
         };
         if let (Some(a), Some(input)) = (&mut self.audio, &p.audio) {
-            count = a.generate(self.engine, &p.ids, input, p.limit, &mut emit)?;
+            (count, audio_tokens) = a.generate(self.engine, &p.ids, input, p.limit, &mut emit)?;
         } else {
             self.engine.generate(&p.ids, p.limit, |token| {
                 count += 1;
@@ -436,7 +455,12 @@ impl Session<'_> {
         } else {
             "stop"
         };
-        let usage = json!({"prompt_tokens":p.ids.len(),"completion_tokens":count,"total_tokens":p.ids.len()+count});
+        let mut usage = json!({"prompt_tokens":p.ids.len(),"completion_tokens":count,"total_tokens":p.ids.len()+count});
+        if let Some(input) = &p.audio {
+            let prompt_audio: usize = input.rows.iter().map(|r| r.len()).sum();
+            usage["prompt_tokens_details"] = json!({"audio_tokens":prompt_audio});
+            usage["completion_tokens_details"] = json!({"audio_tokens":audio_tokens});
+        }
         if let Some(w) = stream {
             w.event(&chunk(json!([{"index":0,"delta":{},"finish_reason":finish}])).to_string())?;
             if d["stream_options"]["include_usage"] == true {
@@ -448,7 +472,9 @@ impl Session<'_> {
         } else {
             let mut message = json!({"role":"assistant","content":out.content});
             if !pcm.is_empty() {
-                message["audio"] = json!({"data":audio::encode(&pcm,d["audio"]["format"]!="pcm16")?,"transcript":out.content});
+                message["content"] = Value::Null;
+                message["audio"] =
+                    json!({"data":audio::encode(&pcm,wav)?,"transcript":out.content});
             }
             if !out.reason.is_empty() {
                 message["reasoning_content"] = json!(out.reason)

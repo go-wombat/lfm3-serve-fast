@@ -106,7 +106,15 @@ async fn route(
     jobs: mpsc::Sender<Job>,
     model: (&'static str, usize),
 ) -> Result<HttpResponse> {
-    match (req.method().as_str(), req.uri().path()) {
+    let path = req.uri().path();
+    let liquid = model.0 == crate::audio::MODEL
+        && matches!(path, "/openai/v1/models" | "/openai/v1/chat/completions");
+    let path = if liquid {
+        &path["/openai".len()..]
+    } else {
+        path
+    };
+    match (req.method().as_str(), path) {
         ("GET", "/health") => {
             return Ok(json_response(
                 200,
@@ -148,8 +156,24 @@ async fn route(
         }
         _ => return Ok(json_response(404, json!({"error":"unknown endpoint"}))),
     }
-    let bytes = req.into_body().collect().await?.to_bytes();
-    let data = match serde_json::from_slice(&bytes) {
+    let bytes = if model.0 == crate::audio::MODEL {
+        match http_body_util::Limited::new(req.into_body(), 16 * 1024 * 1024)
+            .collect()
+            .await
+        {
+            Ok(body) => body.to_bytes(),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                return Ok(json_response(
+                    413,
+                    json!({"error":{"message":"request exceeds 16 MB"}}),
+                ))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        req.into_body().collect().await?.to_bytes()
+    };
+    let data: Value = match serde_json::from_slice(&bytes) {
         Ok(data) => data,
         Err(e) => {
             return Ok(json_response(
@@ -158,6 +182,12 @@ async fn route(
             ))
         }
     };
+    if liquid && data["model"].as_str() != Some(model.0) {
+        return Ok(json_response(
+            400,
+            json!({"error":{"message":"expected model lfm3-audio-2b"}}),
+        ));
+    }
     let (tx, rx) = oneshot::channel();
     jobs.send((Input::Chat(data), tx))
         .await
