@@ -1,24 +1,36 @@
-FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
-RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates ninja-build \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /venv
-ENV PATH=/venv/bin:$PATH PYTORCH_ALLOC_CONF=expandable_segments:True
-RUN pip install --no-cache-dir torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130
-RUN pip install --no-cache-dir transformers==5.19.0 safetensors==0.8.0 \
-    flashinfer-python==0.7.4 apache-tvm-ffi==0.1.11 'nvidia-cutlass-dsl[cu13]==4.8.0' \
-    && pip install --no-cache-dir --no-deps flashinfer-jit-cache-sm120f==0.7.4+cu130 \
-        --index-url https://flashinfer.ai/whl/cu130/
-RUN pip install --no-cache-dir --no-deps flashinfer-jit-cache==0.7.4+cu130 --index-url https://flashinfer.ai/whl/cu130/
-RUN apt-get update && apt-get install -y --no-install-recommends python3-dev && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-RUN pip install --no-cache-dir gguf==0.19.0
-COPY engine.py fast.py qad.py suffix.py chat.py two_slot.py short_prefill.py ./
-COPY rust/ ./rust/
-COPY rust_decode.py rust_bench.py ./
-ARG RUST_DECODE=0
-RUN if [ "$RUST_DECODE" = 1 ]; then \
-        apt-get update && apt-get install -y --no-install-recommends rustc && \
-        sh rust/build.sh && apt-get purge -y --auto-remove rustc && \
-        rm -rf /var/lib/apt/lists/*; \
-    fi
-ENTRYPOINT ["python", "-u", "engine.py", "/weights"]
+ARG DESKTOP_BUILD=nvidia/cuda:13.0.2-devel-ubuntu24.04
+ARG DESKTOP_RUNTIME=nvidia/cuda:13.0.2-runtime-ubuntu24.04
+ARG JETSON=nvcr.io/nvidia/l4t-jetpack:r36.4.0
+ARG ARTIFACTS=build
+
+FROM rust:1.95.0-bookworm AS rust
+FROM ${DESKTOP_BUILD} AS build-amd64
+ENV CUDA_ARCH=portable
+FROM ${JETSON} AS build-arm64
+ENV CUDA_ARCH=sm_87
+
+FROM build-${TARGETARCH} AS build
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
+ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:${PATH}
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs compile-cuda.sh native.cu prefill.cuh ./
+COPY src ./src
+RUN sh compile-cuda.sh && cargo build --release --locked \
+    && mkdir /out && cp target/release/lfm3 liblfm.so /out/
+
+# Reuse binaries compiled in a CUDA container on offline builders.
+FROM scratch AS packaged
+ARG TARGETARCH
+COPY dist/${TARGETARCH}/lfm3 dist/${TARGETARCH}/liblfm.so /out/
+FROM ${ARTIFACTS} AS binaries
+
+FROM ${DESKTOP_RUNTIME} AS runtime-amd64
+ENV LD_LIBRARY_PATH=/native:${LD_LIBRARY_PATH}
+FROM ${JETSON} AS runtime-arm64
+FROM runtime-${TARGETARCH}
+COPY --from=binaries /out/ /native/
+ENTRYPOINT ["/native/lfm3", "/models/model.gguf", "/weights", "0.0.0.0:8080"]
+CMD []

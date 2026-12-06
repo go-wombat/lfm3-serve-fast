@@ -1,4 +1,3 @@
 weights/
-__pycache__/
-.ruff_cache/
-/libdecode.so
+/target/
+/liblfm.so

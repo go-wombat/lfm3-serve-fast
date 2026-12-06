@@ -1,9 +1,0 @@
-*
-!Cargo.toml
-!Cargo.lock
-!build.rs
-!compile-cuda.sh
-!native.cu
-!prefill.cuh
-!src/
-!dist/
