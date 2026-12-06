@@ -66,33 +66,20 @@ impl Audio {
             table: SpeechTable::load(&std::fs::read(root.join("codebook.bf16"))?)?,
         })
     }
-    fn features(&mut self, mel: Vec<f32>) -> Result<Vec<bf16>> {
-        // Bound the exported attention graph's working set on long recordings.
-        // Keep 256 preceding audio tokens, aligned to the encoder's stride.
-        let frames = mel.len() / 128;
-        if frames > 4096 {
-            let mut out = vec![];
-            for start in (0..frames).step_by(2048) {
-                let left = start.saturating_sub(2048);
-                let end = (start + 2048).min(frames);
-                let chunk = mel
-                    .chunks_exact(frames)
-                    .flat_map(|band| band[left..end].iter().copied())
-                    .collect();
-                let rows = self.features(chunk)?;
-                out.extend_from_slice(&rows[(start - left) / 8 * 2048..]);
-            }
-            return Ok(out);
+    fn features(&mut self, samples: &[f32]) -> Result<Vec<bf16>> {
+        let frames = 1 + samples.len().saturating_sub(400).div_ceil(160);
+        if frames <= 4096 {
+            return crate::gpu::encode_audio(&mut self.encoder, samples, frames);
         }
-        let x = Tensor::from_array(([1, 128, mel.len() / 128], mel))?;
-        let out = self.encoder.run(ort::inputs![x])?;
-        Ok(out[0]
-            .try_extract_tensor::<f32>()?
-            .1
-            .iter()
-            .copied()
-            .map(bf16::from_f32)
-            .collect())
+        let mut out = vec![];
+        for start in (0..frames).step_by(2048) {
+            let left = start.saturating_sub(2048);
+            let end = (start + 2048).min(frames);
+            let clip = &samples[left * 160..((end - 1) * 160 + 400).min(samples.len())];
+            let rows = crate::gpu::encode_audio(&mut self.encoder, clip, end - left)?;
+            out.extend_from_slice(&rows[(start - left) / 8 * 2048..]);
+        }
+        Ok(out)
     }
     pub fn input(&mut self, messages: &[Value], ids: &mut Vec<u32>, speech: bool) -> Result<Input> {
         let mut clips = vec![];
@@ -115,7 +102,7 @@ impl Audio {
             if samples.is_empty() || samples.len() > LIMIT * 1280 {
                 return Err("invalid audio length".into());
             }
-            clips.push(self.features(signal::mel(&samples))?);
+            clips.push(self.features(&samples)?);
         }
         let mut clips = clips.into_iter();
         let mut rows = vec![];
@@ -176,13 +163,14 @@ impl Audio {
         let codes: Vec<_> = (0..12)
             .flat_map(|b| frames.iter().map(move |f| f[b]))
             .collect();
-        let out = self.codec.run(ort::inputs![Tensor::from_array((
-            [1, 12, frames.len()],
-            codes
-        ))?])?;
-        let pcm = signal::synth(out[0].try_extract_tensor::<f32>()?.1);
-        let end = pcm.len() - if finish { 0 } else { 480 };
-        let result = pcm[*sent - start * 1920..end].to_vec();
+        let mut binding = self.codec.create_binding()?;
+        binding.bind_input(
+            self.codec.inputs()[0].name(),
+            &Tensor::from_array(([1, 12, frames.len()], codes))?,
+        )?;
+        binding.bind_output_to_device(self.codec.outputs()[0].name(), &audio_memory()?)?;
+        let out = self.codec.run_binding(&binding)?;
+        let result = crate::gpu::synth_audio(&out[0], *sent - start * 1920, finish)?;
         *sent += result.len();
         Ok(result)
     }
@@ -309,7 +297,7 @@ impl Audio {
             }
             let end = if last { buf.len() } else { need };
             let samples = signal::read(&buf[..end], true)?;
-            let features = self.features(signal::mel(&samples))?;
+            let features = self.features(&samples)?;
             let rows = &features[consumed / 1280 * 2048..];
             if !voice && blocks == 31 {
                 gpu.start_audio(LIMIT)?;

@@ -859,3 +859,82 @@ extern "C" int speech_hidden(const B *src, float *out) {
   cast_hidden<<<8, 256, 0, stream>>>(src, out);
   return cudaStreamSynchronize(stream);
 }
+
+#include <cufft.h>
+__device__ float hann(int i, int n) {
+  return .5f - .5f * cosf(6.28318530718f * i / n);
+}
+__global__ void windows(const float *x, int count, float *out) {
+  int t = blockIdx.x, i = threadIdx.x, j = t * 160 + i;
+  out[t * 400 + i] = j < count ? x[j] * hann(i, 400) : 0;
+}
+__device__ float mel_edge(int i) {
+  double m = i * (15. + log(8.) * 27. / log(6.4)) / 129.;
+  return m < 15. ? m * 200. / 3. : 1000. * pow(6.4, (m - 15.) / 27.);
+}
+__global__ void mel_power(const float2 *bins, float *out) {
+  int t = blockIdx.x, b = threadIdx.x;
+  float l = mel_edge(b), c = mel_edge(b+1), h = mel_edge(b+2), sum = 0;
+  for (int k = int(l / 40) + 1; k <= 200 && k * 40 < h; ++k) {
+    float f = k * 40;
+    float w = fminf((f-l)/(c-l), (h-f)/(h-c)) * 2 / (h-l);
+    float2 z = bins[t * 201 + k];
+    sum += (z.x*z.x + z.y*z.y) * w;
+  }
+  out[b * gridDim.x + t] = (log10f(fmaxf(sum, 1e-12f)) + 4) * .25f;
+}
+__global__ void polar_bins(const float *x, float2 *bins) {
+  int t = blockIdx.x, i = threadIdx.x;
+  x += 1282 * t;
+  float s, c;
+  sincosf(x[641+i], &s, &c);
+  float a = expf(x[i]);
+  bins[t*641+i] = make_float2(a*c, i == 0 || i == 640 ? 0.f : a*s);
+}
+__global__ void overlap_pcm(const float *x, int frames, int start, int n, short *out) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  int i = start + j + 480;
+  float sum = 0, norm = 0;
+  for (int t = max(0,i/320-3); t <= min(frames-1,i/320); ++t) {
+    int k = i - t*320;
+    float w = hann(k,1280);
+    sum += x[t*1280+k]*w;
+    norm += w*w;
+  }
+  out[j] = short(fminf(32767.f, fmaxf(-32768.f, roundf(sum * 25.6f / norm))));
+}
+// Only the most recent batch size is needed once the codec window is full.
+struct AudioFFT {
+  cufftHandle plan = 0;
+  int batch = 0;
+  ~AudioFFT() { if (plan) cufftDestroy(plan); }
+  bool prepare(int n, cufftType type, int count) {
+    if (batch == count) return true;
+    if (plan) cufftDestroy(plan);
+    plan = 0;
+    batch = 0;
+    if (cufftPlan1d(&plan,n,type,count) || cufftSetStream(plan,stream)) return false;
+    batch = count;
+    return true;
+  }
+};
+extern "C" int mel_gpu(const float *samples, int count, int frames, float *x,
+                       float2 *bins, float *out) {
+  static thread_local AudioFFT fft;
+  if (!fft.prepare(400,CUFFT_R2C,frames)) return -1;
+  windows<<<frames,400,0,stream>>>(samples,count,x);
+  if (cufftExecR2C(fft.plan,x,bins)) return -1;
+  mel_power<<<frames,128,0,stream>>>(bins,out);
+  return cudaStreamSynchronize(stream);
+}
+extern "C" int synth_gpu(const float *features, int frames, float2 *bins,
+                         float *x, int start, int n, short *pcm, short *host) {
+  static thread_local AudioFFT fft;
+  if (!fft.prepare(1280,CUFFT_C2R,frames)) return -1;
+  polar_bins<<<frames,641,0,stream>>>(features,bins);
+  if (cufftExecC2R(fft.plan,bins,x)) return -1;
+  overlap_pcm<<<(n+255)/256,256,0,stream>>>(x,frames,start,n,pcm);
+  CHECK(cudaMemcpyAsync(host,pcm,n*sizeof(short),cudaMemcpyDeviceToHost,stream));
+  return cudaStreamSynchronize(stream);
+}

@@ -19,6 +19,17 @@ extern "C" {
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
+    fn mel_gpu(samples: P, count: i32, frames: i32, x: P, bins: P, out: P) -> i32;
+    fn synth_gpu(
+        features: *const c_void,
+        frames: i32,
+        bins: P,
+        x: P,
+        start: i32,
+        n: i32,
+        pcm: P,
+        host: *mut i16,
+    ) -> i32;
     fn sample_speech(
         logits: *const c_void,
         last: P,
@@ -829,4 +840,91 @@ impl Engine {
         check(unsafe { read_hidden(self.decode.y.0, h.as_mut_ptr()) })?;
         Ok(h.into_iter().map(f32::from).collect())
     }
+}
+
+pub fn encode_audio(
+    session: &mut ort::session::Session,
+    samples: &[f32],
+    frames: usize,
+) -> Result<Vec<half::bf16>> {
+    use ort::value::{Shape, TensorRefMut};
+    let input = Buf::new(samples.len() * 4)?;
+    check(unsafe { upload(input.0, samples.as_ptr().cast(), samples.len() * 4) })?;
+    let time = Buf::new(frames * 400 * 4)?;
+    let bins = Buf::new(frames * 201 * 8)?;
+    let mel = Buf::new(frames * 128 * 4)?;
+    check(unsafe {
+        mel_gpu(
+            input.0,
+            samples.len() as i32,
+            frames as i32,
+            time.0,
+            bins.0,
+            mel.0,
+        )
+    })?;
+    let shape = Shape::new([1, 128, frames as i64]);
+    let view = unsafe {
+        TensorRefMut::<f32>::from_raw(
+            ort::memory::MemoryInfo::new(
+                ort::memory::AllocationDevice::CUDA,
+                0,
+                ort::memory::AllocatorType::Device,
+                ort::memory::MemoryType::Default,
+            )?,
+            mel.0,
+            shape,
+        )?
+    };
+    #[cfg(target_arch = "aarch64")]
+    let view = view.to(ort::memory::AllocationDevice::CPU, 0)?;
+    let out = session.run(ort::inputs![&*view])?;
+    Ok(out[0]
+        .try_extract_tensor::<f32>()?
+        .1
+        .iter()
+        .copied()
+        .map(half::bf16::from_f32)
+        .collect())
+}
+
+pub fn synth_audio(
+    features: &ort::value::DynValue,
+    start: usize,
+    finish: bool,
+) -> Result<Vec<i16>> {
+    let values = features.downcast_ref::<ort::value::TensorValueType<f32>>()?;
+    let frames = values.shape().num_elements() / 1282;
+    let end = frames * 320 - if finish { 0 } else { 480 };
+    if end <= start {
+        return Ok(vec![]);
+    }
+    let n = end - start;
+    #[cfg(target_arch = "x86_64")]
+    let ptr = values.data_ptr();
+    #[cfg(target_arch = "aarch64")]
+    let copy = {
+        let b = Buf::new(frames * 1282 * 4)?;
+        check(unsafe { upload(b.0, values.data_ptr(), frames * 1282 * 4) })?;
+        b
+    };
+    #[cfg(target_arch = "aarch64")]
+    let ptr = copy.0;
+    let bins = Buf::new(frames * 641 * 8)?;
+    let time = Buf::new(frames * 1280 * 4)?;
+    let pcm = Buf::new(n * 2)?;
+    let mut out = vec![0i16; n];
+    check(unsafe {
+        synth_gpu(
+            ptr,
+            frames as i32,
+            bins.0,
+            time.0,
+            start as i32,
+            n as i32,
+            pcm.0,
+            out.as_mut_ptr(),
+        )
+    })?;
+    Ok(out)
 }

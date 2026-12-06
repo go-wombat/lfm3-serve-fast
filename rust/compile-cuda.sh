@@ -12,5 +12,5 @@ case "${CUDA_ARCH:-portable}" in
     done ;;
   *) set -- "-arch=$CUDA_ARCH" ;;
 esac
-nvcc -std=c++17 -O3 "$@" -Xcompiler=-fPIC --shared native.cu -lcublasLt \
+nvcc -std=c++17 -O3 "$@" -Xcompiler=-fPIC --shared native.cu -lcublasLt -lcufft \
   -L"${CUDA_HOME:-/usr/local/cuda}/lib64/stubs" -lcuda -o liblfm.so

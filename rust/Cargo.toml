@@ -17,5 +17,4 @@ base64 = "0.22"
 half = "2"
 hound = "3.5"
 rand = "0.8"
-rustfft = "6"
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-23"] }
