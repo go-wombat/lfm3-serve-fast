@@ -746,7 +746,7 @@ impl Engine {
     }
     // Text and speech both supply an embedding in decode.x. Capture the shared
     // backbone once. Masks and random sampling change between steps.
-    unsafe fn audio_decode(&mut self, mask: Option<i32>) -> Result<()> {
+    unsafe fn audio_decode(&mut self) -> Result<()> {
         if self.cache.audio_graph.is_none() {
             check(begin_graph())?;
             self.layers_forward(&self.decode, 1, Output::Hidden)?;
@@ -754,14 +754,14 @@ impl Engine {
             check(end_graph(&mut graph))?;
             self.cache.audio_graph = Some(Graph(graph));
         }
-        check(replay(self.cache.audio_graph.as_ref().unwrap().0))?;
-        if let Some(mask) = mask {
-            // The graph has already advanced the position.
-            self.score(&self.decode, 0, mask);
-        }
-        Ok(())
+        check(replay(self.cache.audio_graph.as_ref().unwrap().0))
     }
-    pub fn audio_step(&mut self, ids: &[u32], rows: &[AudioRows], mask: i32) -> Result<u32> {
+    pub fn audio_token(&self, mask: i32) -> Result<u32> {
+        // The backbone already advanced the position. Only text needs the vocabulary.
+        unsafe { self.score(&self.decode, 0, mask) };
+        self.token()
+    }
+    pub fn audio_step(&mut self, ids: &[u32], rows: &[AudioRows]) -> Result<()> {
         let mut rows = rows
             .iter()
             .flat_map(|r| (0..r.len).map(move |i| r.buf.0.wrapping_byte_add(i * 4096)));
@@ -791,32 +791,22 @@ impl Engine {
                     continue;
                 }
                 if chunk.len() == 1 {
-                    self.audio_decode(Some(mask))?;
+                    self.audio_decode()?;
                     continue;
                 }
-                self.layers_forward(w, chunk.len() as i32, Output::Token(mask))?;
+                self.layers_forward(w, chunk.len() as i32, Output::Hidden)?;
                 if extra.is_some() {
                     check(copy_state(self.decode.y.0, w.y.0, 4096))?;
                 }
             }
         }
-        self.token()
+        Ok(())
     }
-    pub fn speech_step(
-        &mut self,
-        depth: &Depth,
-        codes: &[i64; 12],
-        next_is_speech: bool,
-        mask: i32,
-    ) -> Result<Option<u32>> {
+    pub fn speech_step(&mut self, depth: &Depth, codes: &[i64; 12]) -> Result<()> {
         unsafe {
             embed_speech(depth.table.0, codes.as_ptr(), self.decode.x.0);
-            self.audio_decode((!next_is_speech).then_some(mask))?;
-            if next_is_speech {
-                return Ok(None);
-            }
+            self.audio_decode()
         }
-        Ok(Some(self.token()?))
     }
 }
 

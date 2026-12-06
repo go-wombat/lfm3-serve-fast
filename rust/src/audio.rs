@@ -97,13 +97,12 @@ impl Audio {
     ) -> Result<(usize, usize)> {
         gpu.start_audio(ids.len() + limit, sampling)?;
         let mask = if input.speech { 1 } else { 2 };
-        let token = gpu.audio_step(ids, &input.rows, mask)?;
-        self.finish(gpu, token, *ids.last().unwrap(), mask, limit, emit)
+        gpu.audio_step(ids, &input.rows)?;
+        self.finish(gpu, *ids.last().unwrap(), mask, limit, emit)
     }
     fn finish(
         &mut self,
         gpu: &mut Engine,
-        mut token: u32,
         marker: u32,
         mask: i32,
         limit: usize,
@@ -119,7 +118,6 @@ impl Audio {
 
         let mut count = 0;
         while count < limit {
-            let mut speech_codes = None;
             let alternate = mixed;
             if speaking {
                 let codes = self.depth.frame(gpu, &mut sampler, frames)?;
@@ -133,13 +131,18 @@ impl Audio {
                         Some(state) => state,
                         slot @ None => slot.insert(self.codec.stream()?),
                     };
-                    if frames == 2 || frames % 8 == 0 {
+                    // Send the first playable audio immediately, then grow packets.
+                    if frames == 1 || frames == 3 || frames % 8 == 0 {
                         emit(Event::Pcm(&self.codec.pcm(state, &pending, false)?))?;
                         pending.clear();
                     }
                 }
-                speech_codes = Some(codes);
+                if count + 1 < limit {
+                    emit(Event::BetweenFrames(self, gpu))?;
+                    gpu.speech_step(&self.depth, &codes)?;
+                }
             } else {
+                let token = gpu.audio_token(mask)?;
                 match token {
                     EOS => break,
                     TEXT_END if mixed => {
@@ -159,6 +162,9 @@ impl Audio {
                         }
                     }
                 }
+                if count + 1 < limit {
+                    gpu.audio_step(&[token], &[])?;
+                }
             }
             if alternate && mixed {
                 slots -= 1;
@@ -168,16 +174,6 @@ impl Audio {
                 }
             }
             count += 1;
-            if count < limit {
-                if let Some(codes) = speech_codes {
-                    emit(Event::BetweenFrames(self, gpu))?;
-                    if let Some(next) = gpu.speech_step(&self.depth, &codes, speaking, mask)? {
-                        token = next;
-                    }
-                } else {
-                    token = gpu.audio_step(&[token], &[], mask)?;
-                }
-            }
         }
         if let Some(mut state) = codec {
             emit(Event::Pcm(&self.codec.pcm(&mut state, &pending, true)?))?;
@@ -245,41 +241,35 @@ impl Audio {
             if used >= LIMIT {
                 return Err("audio context exhausted".into());
             }
-            let mask = if voice {
-                1
-            } else if last {
-                2
-            } else {
-                3
-            };
-            let mut next = if pending.is_empty() {
-                EOS
-            } else {
-                gpu.audio_step(&pending, rows, mask)?
-            };
-            pending.clear();
-            if voice && last {
-                self.finish(gpu, next, MIXED, 1, (LIMIT - used).min(1024), emit)?;
-                return Ok(());
-            }
-            if !voice {
-                for _ in 0..128 {
-                    if matches!(next, TEXT_END | EOS | 124895 | 124899) {
-                        break;
+            if !pending.is_empty() {
+                gpu.audio_step(&pending, rows)?;
+                if !voice {
+                    let mask = if last { 2 } else { 3 };
+                    for _ in 0..128 {
+                        let next = gpu.audio_token(mask)?;
+                        if matches!(next, TEXT_END | EOS | 124895 | 124899) {
+                            break;
+                        }
+                        if next != 125016 {
+                            emit(Event::Text(next))?;
+                        }
+                        used += 1;
+                        if used >= LIMIT {
+                            return Err("audio context exhausted".into());
+                        }
+                        gpu.audio_step(&[next], &[])?;
                     }
-                    if next != 125016 {
-                        emit(Event::Text(next))?;
-                    }
-                    used += 1;
-                    if used >= LIMIT {
-                        return Err("audio context exhausted".into());
-                    }
-                    next = gpu.audio_step(&[next], &[], mask)?;
                 }
-                pending.push(TEXT_END);
             }
             if last {
+                if voice {
+                    self.finish(gpu, MIXED, 1, (LIMIT - used).min(1024), emit)?;
+                }
                 return Ok(());
+            }
+            pending.clear();
+            if !voice {
+                pending.push(TEXT_END);
             }
             consumed += STEP;
             blocks += 1;
