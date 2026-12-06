@@ -20,7 +20,7 @@ COPY Cargo.toml Cargo.lock build.rs fetch-ort.sh compile-cuda.sh native.cu prefi
 RUN sh fetch-ort.sh
 COPY src ./src
 RUN sh compile-cuda.sh && cargo build --release --locked \
-    && mkdir /out && cp target/release/lfm3 liblfm.so libonnxruntime.so /out/
+    && mkdir /out && cp target/release/lfm3 liblfm.so audio-libs/* /out/
 
 # Reuse binaries compiled in a CUDA container on offline builders.
 FROM scratch AS packaged
@@ -29,6 +29,7 @@ COPY dist/${TARGETARCH}/ /out/
 FROM ${ARTIFACTS} AS binaries
 
 FROM ${DESKTOP_RUNTIME} AS runtime-amd64
+ENV LD_LIBRARY_PATH=/native:${LD_LIBRARY_PATH}
 FROM ${JETSON} AS runtime-arm64
 FROM runtime-${TARGETARCH}
 COPY --from=binaries /out/ /native/

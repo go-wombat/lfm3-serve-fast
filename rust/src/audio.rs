@@ -42,9 +42,19 @@ impl Audio {
     pub fn load(root: &Path) -> Result<Self> {
         ort::init_from(std::env::current_exe()?.with_file_name("libonnxruntime.so"))?.commit();
         let open = |name: &str| -> Result<Session> {
-            Ok(Session::builder()?
-                .with_intra_threads(4)
+            let builder = Session::builder()?;
+            #[cfg(target_arch = "x86_64")]
+            let mut builder = builder
+                .with_execution_providers([ort::ep::CUDA::default()
+                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    .build()
+                    .error_on_failure()])
                 .map_err(|e| e.to_string())?
+                .with_intra_threads(1)
+                .map_err(|e| e.to_string())?;
+            #[cfg(target_arch = "aarch64")]
+            let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
+            Ok(builder
                 .commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
         };
         let bytes = std::fs::read(root.join("codebook.bf16"))?;
