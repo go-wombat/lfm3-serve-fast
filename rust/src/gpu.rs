@@ -257,11 +257,18 @@ struct Checkpoint {
     prefix: Vec<u32>,
     saved: Vec<Buf>,
 }
+enum Output {
+    CacheOnly,
+    Hidden,
+    Token(i32),
+}
+
 #[derive(Default)]
 struct Cache {
     lazy: bool,
     checkpoints: [Checkpoint; 2],
     graph: Option<Graph>,
+    speech_graph: Option<Graph>,
     states: Vec<Buf>,
     capacity: usize,
 }
@@ -449,15 +456,17 @@ impl Engine {
     }
     unsafe fn forward(&self, work: &Workspace, n: i32, final_chunk: bool) -> Result<()> {
         embed(self.vocab.0, self.ids.0, work.x.0, n);
-        self.layers_forward(work, n, final_chunk, 0)
+        self.layers_forward(
+            work,
+            n,
+            if final_chunk {
+                Output::Token(0)
+            } else {
+                Output::CacheOnly
+            },
+        )
     }
-    unsafe fn layers_forward(
-        &self,
-        work: &Workspace,
-        n: i32,
-        final_chunk: bool,
-        mask: i32,
-    ) -> Result<()> {
+    unsafe fn layers_forward(&self, work: &Workspace, n: i32, output_kind: Output) -> Result<()> {
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
             // The final layer is a seven-tap convolution followed by token-local
@@ -491,7 +500,7 @@ impl Engine {
                 } => {
                     proj(input, y, a, 2048, 6144)?;
                     conv(a, filter.0, state.0, z, n);
-                    if last && !final_chunk {
+                    if last && matches!(output_kind, Output::CacheOnly) {
                         break;
                     }
                     proj(output, z, y, 2048, 2048)?;
@@ -554,8 +563,10 @@ impl Engine {
                 residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
             }
         }
-        if final_chunk {
+        if !matches!(output_kind, Output::CacheOnly) {
             rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);
+        }
+        if let Output::Token(mask) = output_kind {
             head(
                 self.vocab.0,
                 self.codes.0,
@@ -855,7 +866,7 @@ impl Engine {
                         check(copy_state(w.x.0.byte_add(i * 4096), row, 4096))?;
                     }
                 }
-                self.layers_forward(w, chunk.len() as i32, true, mask)?;
+                self.layers_forward(w, chunk.len() as i32, Output::Token(mask))?;
                 if extra.is_some() {
                     check(copy_state(self.decode.y.0, w.y.0, 4096))?;
                 }
@@ -863,12 +874,31 @@ impl Engine {
         }
         self.token()
     }
-    pub fn speech_step(&self, table: &SpeechTable, codes: &[i64; 12], mask: i32) -> Result<u32> {
+    pub fn speech_step(
+        &mut self,
+        table: &SpeechTable,
+        codes: &[i64; 12],
+        next_is_speech: bool,
+        mask: i32,
+    ) -> Result<Option<u32>> {
         unsafe {
             embed_speech((table.0).0, codes.as_ptr(), self.decode.x.0);
-            self.layers_forward(&self.decode, 1, true, mask)?;
+            if next_is_speech {
+                // The depth decoder consumes the normalized hidden state directly.
+                // Skip vocabulary scoring and the host token read between audio frames.
+                if self.cache.speech_graph.is_none() {
+                    check(begin_graph())?;
+                    self.layers_forward(&self.decode, 1, Output::Hidden)?;
+                    let mut graph = null_mut();
+                    check(end_graph(&mut graph))?;
+                    self.cache.speech_graph = Some(Graph(graph));
+                }
+                check(replay(self.cache.speech_graph.as_ref().unwrap().0))?;
+                return Ok(None);
+            }
+            self.layers_forward(&self.decode, 1, Output::Token(mask))?;
         }
-        self.token()
+        Ok(Some(self.token()?))
     }
     #[cfg(target_arch = "aarch64")]
     fn hidden(&self) -> Result<Vec<f32>> {

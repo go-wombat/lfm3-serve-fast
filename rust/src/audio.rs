@@ -245,12 +245,14 @@ impl Audio {
             }
             count += 1;
             if count < limit {
-                token = if let Some(codes) = speech_codes {
+                if let Some(codes) = speech_codes {
                     emit(Event::BetweenFrames(self, gpu))?;
-                    gpu.speech_step(&self.table, &codes, mask)?
+                    if let Some(next) = gpu.speech_step(&self.table, &codes, speaking, mask)? {
+                        token = next;
+                    }
                 } else {
-                    gpu.audio_step(&[token], &[], mask)?
-                };
+                    token = gpu.audio_step(&[token], &[], mask)?;
+                }
             }
         }
         if !frames.is_empty() {
