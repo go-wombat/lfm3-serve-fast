@@ -447,8 +447,8 @@ impl Engine {
             self.cache.states = states;
             self.cache.capacity = capacity;
             self.cache.lazy = lazy;
-            if let Some(d) = &self.draft {
-                self.cache.draft = Some(dspark::State::new(self, d)?);
+            if self.draft.is_some() {
+                self.cache.draft = Some(dspark::State::new(self)?);
             }
         }
         self.pos.zero()
@@ -457,12 +457,25 @@ impl Engine {
     // rings need a snapshot. A window can wrap across the end of the ring.
     fn snapshot(&mut self, slot: usize, offset: usize, restore: bool) -> Result<()> {
         let buffers = &mut self.cache.checkpoints[slot].saved;
-        let mut index = 0;
-        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
-            let (planes, bytes, start) = match layer.op {
-                Op::Att { local: false, .. } => continue,
-                Op::Att { local: true, .. } => (2, WINDOW * 1024, (offset - WINDOW) % RING * 1024),
-                Op::Conv { .. } => (1, 7 * 4096, 0),
+        let target = self
+            .layers
+            .iter()
+            .zip(&self.cache.states)
+            .filter_map(|(l, b)| match l.op {
+                Op::Att { local: false, .. } => None,
+                Op::Att { local: true, .. } => Some((b, true)),
+                Op::Conv { .. } => Some((b, false)),
+            });
+        let draft = self
+            .cache
+            .draft
+            .iter()
+            .flat_map(|d| d.kv[..3].iter().map(|b| (b, true)));
+        for (index, (state, sliding)) in target.chain(draft).enumerate() {
+            let (planes, bytes, start) = if sliding {
+                (2, WINDOW * 1024, (offset - WINDOW) * 1024 % (state.1 / 2))
+            } else {
+                (1, 7 * 4096, 0)
             };
             if index == buffers.len() {
                 buffers.push(Buf::new(planes * bytes)?)
@@ -483,7 +496,6 @@ impl Engine {
                     }
                 }
             }
-            index += 1;
         }
         Ok(())
     }
@@ -701,19 +713,19 @@ impl Engine {
         // Keep the full-chunk fallback when a new question changes the tail.
         // A 64-token stride leaves 24 to 87 tokens for the question and template.
         let tail = (ids.len().saturating_sub(24) / 64 * 64).max(boundary);
+        let tail = if tail >= WINDOW { tail } else { 0 };
         let rows = (ids.len() - offset).min(CHUNK);
         let prompt = if rows > 32 {
             Some(Workspace::new(rows)?)
         } else {
             None
         };
-        let mut pending = 0;
         let mut last_chunk = 0;
         while offset < ids.len() {
             let mut end = (offset + CHUNK).min(ids.len());
             if offset < boundary {
                 end = end.min(boundary);
-            } else if boundary > 0 && offset < tail {
+            } else if offset < tail {
                 end = tail;
             }
             let chunk = &ids[offset..end];
@@ -726,16 +738,19 @@ impl Engine {
                 )?;
                 if let (Some(d), Some(state)) = (&self.draft, &self.cache.draft) {
                     last_chunk = chunk.len();
-                    pending = if end == ids.len() {
-                        chunk.len().min(8)
-                    } else {
-                        0
-                    };
-                    d.prefill(self, state, offset, chunk.len() - pending)?;
+                    if end < ids.len() {
+                        d.prefill(
+                            self,
+                            state,
+                            offset,
+                            chunk.len(),
+                            boundary.saturating_sub(WINDOW),
+                        )?;
+                    }
                 }
             }
             offset = end;
-            if boundary > 0 && (offset == boundary || offset == tail) {
+            if offset == boundary || offset == tail {
                 let slot = usize::from(offset != boundary);
                 self.cache.checkpoints[slot].prefix.clear();
                 self.snapshot(slot, offset, false)?;
@@ -746,7 +761,7 @@ impl Engine {
         }
         drop(prompt);
         if self.draft.is_some() {
-            return self.speculate(ids.len(), pending, last_chunk, limit, emit);
+            return self.speculate(ids.len(), last_chunk, limit, emit);
         }
         for i in 0..limit {
             if i != 0 {

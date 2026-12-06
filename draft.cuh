@@ -115,7 +115,7 @@ __global__ void add(B *x, const B *y) {
   int i = blockIdx.x * 256 + threadIdx.x;
   x[i] += y[i];
 }
-__global__ void rot(B *x, const B *w, B *dst, const int *pos, int heads) {
+__global__ void rot(B *x, const B *w, B *dst, const int *pos, int heads, int cap) {
   int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, p = *pos + t;
   B *z = x + (t * heads + h) * 128;
   float a = z[j], b = z[j + 64], d = rsqrtf(sum(a * a + b * b) / 128 + 1e-5f);
@@ -123,13 +123,13 @@ __global__ void rot(B *x, const B *w, B *dst, const int *pos, int heads) {
   b = float(B(b * d) * w[j + 64]);
   float sn, cs;
   sincosf(p * powf(10000.f, -j / 64.f), &sn, &cs);
-  B *out = dst ? dst + (p * heads + h) * 128 : z;
+  B *out = dst ? dst + ((p % cap) * heads + h) * 128 : z;
   out[j] = B(a * cs - b * sn);
   out[j + 64] = B(b * cs + a * sn);
 }
-__global__ void store(const B *v, B *dst, const int *p) {
+__global__ void store(const B *v, B *dst, const int *p, int cap) {
   int j = blockIdx.x * 256 + threadIdx.x;
-  dst[*p * 512 + j] = v[j];
+  dst[((*p + j / 512) % cap) * 512 + j % 512] = v[j];
 }
 __global__ void combine(const float *p, B *y, int n) {
   int r = blockIdx.x, j = threadIdx.x;
@@ -222,9 +222,10 @@ struct Work {
   unsigned tmp[128 * 8192 / 4];
 };
 extern "C" size_t spark_bytes() { return sizeof(Work); }
+enum class Pass : int { Draft, Prefill, GlobalOnly };
 extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
-                         int *id, int offset, int n, int only, B *const *states,
-                         int cap) {
+                         int *id, int offset, int n, Pass mode, B *const *states,
+                         int global_cap, int ring) {
   auto mm = [&](B *w, B *x, B *y, int n, int k, int rows) {
     quant<<<n, 256, 0, stream>>>(x, (F8 *)d->tmp, d->sc, k);
     if (rows <= 6144 && n <= 8) {
@@ -241,25 +242,26 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
   gather<<<n * 32, 256, 0, stream>>>(taps, d->joined, offset, 1024);
   mm(m->fc, d->joined, d->ctx, n, 8192, 2048);
   norm<<<n, 256, 0, stream>>>(d->ctx, m->hidden, d->ctx, 2048);
-  if (!only) {
+  if (mode == Pass::Draft) {
     init_ids<<<1, 32, 0, stream>>>(id);
     embed(vocab, id + 2, d->x, 7);
   }
-  for (int i = 0; i < 4; i++) {
+  for (int i = mode == Pass::GlobalOnly ? 3 : 0; i < 4; i++) {
+    int cap = i == 3 ? global_cap : ring;
     auto l = m->layers[i];
     B *cache = states[i];
     auto kv = [&](B *x, int rows, int *pos) {
       mm(l.k, x, d->k, rows, 2048, 512);
       mm(l.v, x, d->v, rows, 2048, 512);
-      rot<<<dim3(4, rows), 64, 0, stream>>>(d->k, l.kn, cache, pos, 4);
-      store<<<rows * 2, 256, 0, stream>>>(d->v, cache + cap * 512, pos);
+      rot<<<dim3(4, rows), 64, 0, stream>>>(d->k, l.kn, cache, pos, 4, cap);
+      store<<<rows * 2, 256, 0, stream>>>(d->v, cache + cap * 512, pos, cap);
     };
     kv(d->ctx, n, id);
-    if (only)
+    if (mode != Pass::Draft)
       continue;
     norm<<<7, 256, 0, stream>>>(d->x, l.in, d->u, 2048);
     mm(l.q, d->u, d->q, 7, 2048, 2048);
-    rot<<<dim3(16, 7), 64, 0, stream>>>(d->q, l.qn, nullptr, id + 1, 16);
+    rot<<<dim3(16, 7), 64, 0, stream>>>(d->q, l.qn, nullptr, id + 1, 16, cap);
     kv(d->u, 7, id + 1);
     int splits = i == 3 ? 32 : 8;
     if (i == 3)
@@ -278,7 +280,7 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     mm(l.down, d->a, d->u, 7, 6144, 2048);
     add<<<56, 256, 0, stream>>>(d->x, d->u);
   }
-  if (!only) {
+  if (mode == Pass::Draft) {
     norm<<<7, 256, 0, stream>>>(d->x, m->norm, d->u, 2048);
     mm(m->head, d->u, d->logits, 7, 2048, 32000);
     for (int j = 0; j < 7; j++) {

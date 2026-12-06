@@ -1,4 +1,25 @@
 use super::*;
+use std::cell::OnceCell;
+
+const RING_ROWS: usize = 2 * WINDOW;
+#[repr(i32)]
+enum Pass {
+    Draft,
+    Prefill,
+    GlobalOnly,
+}
+
+unsafe fn replay_cached(slot: &OnceCell<Graph>, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let graph = match slot.get() {
+        Some(graph) => graph,
+        None => {
+            let graph = Graph::capture(run)?;
+            slot.get_or_init(|| graph)
+        }
+    };
+    check(replay(graph.0))
+}
+
 extern "C" {
     fn spark_supported() -> i32;
     fn download(dst: P, src: P, n: usize) -> i32;
@@ -14,9 +35,10 @@ extern "C" {
         ids: P,
         offset: i32,
         n: i32,
-        only: i32,
+        mode: Pass,
         states: *const P,
         cap: i32,
+        ring: i32,
     ) -> i32;
 }
 pub(super) struct DSpark {
@@ -28,9 +50,9 @@ pub(super) struct DSpark {
     pub(super) scores: Buf,
 }
 pub(super) struct State {
-    verify: Vec<Graph>,
-    draft: Vec<Graph>,
-    kv: Vec<Buf>,
+    verify: [OnceCell<Graph>; 7],
+    draft: [OnceCell<Graph>; 8],
+    pub(super) kv: Vec<Buf>,
     cap: usize,
 }
 impl DSpark {
@@ -107,7 +129,7 @@ impl DSpark {
         }
         Ok(())
     }
-    unsafe fn run(&self, e: &Engine, s: &State, offset: usize, n: usize, only: bool) -> Result<()> {
+    unsafe fn run(&self, e: &Engine, s: &State, offset: usize, n: usize, mode: Pass) -> Result<()> {
         let kv: [P; 4] = std::array::from_fn(|i| s.kv[i].0);
         check(spark_run(
             self.ptr.as_ptr(),
@@ -117,9 +139,10 @@ impl DSpark {
             self.ids.0,
             offset as i32,
             n as i32,
-            only as i32,
+            mode,
             kv.as_ptr(),
             s.cap as i32,
+            RING_ROWS as i32,
         ))
     }
     pub(super) unsafe fn prefill(
@@ -128,62 +151,55 @@ impl DSpark {
         s: &State,
         start: usize,
         n: usize,
+        keep_from: usize,
     ) -> Result<()> {
         for off in (0..n).step_by(128) {
             let pos = (start + off) as i32;
             check(upload(self.ids.0, (&pos as *const i32).cast(), 4))?;
-            self.run(e, s, off, (n - off).min(128), true)?;
+            let rows = (n - off).min(128);
+            // Only the global layer reads positions older than the next saved window.
+            let mode = if start + off + rows <= keep_from {
+                Pass::GlobalOnly
+            } else {
+                Pass::Prefill
+            };
+            self.run(e, s, off, rows, mode)?;
         }
         Ok(())
     }
 }
 impl State {
-    pub(super) fn new(e: &Engine, d: &DSpark) -> Result<Self> {
+    pub(super) fn new(e: &Engine) -> Result<Self> {
         let mut cap = e.cache.capacity + 8;
         if e.cache.lazy {
             cap = cap.next_multiple_of(PAGE_ROWS)
         }
         let kv = (0..4)
-            .map(|_| {
-                if e.cache.lazy {
+            .map(|i| {
+                if i < 3 {
+                    Buf::new(RING_ROWS * 2048)
+                } else if e.cache.lazy {
                     Buf::virtual_kv(cap * 2048)
                 } else {
                     Buf::new(cap * 2048)
                 }
             })
             .collect::<Result<_>>()?;
-        let mut s = Self {
-            verify: vec![],
-            draft: vec![],
+        Ok(Self {
+            verify: Default::default(),
+            draft: Default::default(),
             kv,
             cap,
-        };
-        unsafe {
-            for n in 2..=8 {
-                s.verify.push(Graph::capture(|| {
-                    embed(e.vocab.0, e.ids.0, e.decode.x.0, n);
-                    e.layers_forward(&e.decode, n, Output::Verify)
-                })?);
-            }
-            for n in 1..=8 {
-                let graph = Graph::capture(|| d.run(e, &s, 0, n, false))?;
-                s.draft.push(graph)
-            }
-        }
-        Ok(s)
+        })
     }
     pub(super) fn resize(&mut self, rows: usize) -> Result<()> {
-        for b in &mut self.kv {
-            b.resize_kv(rows)?
-        }
-        Ok(())
+        self.kv[3].resize_kv(rows)
     }
 }
 impl Engine {
     pub(super) fn speculate(
         &mut self,
         start: usize,
-        tail: usize,
         last_chunk: usize,
         limit: usize,
         mut emit: impl FnMut(u32) -> Result<bool>,
@@ -195,6 +211,7 @@ impl Engine {
         }
         let mut left = limit - 1;
         let mut pos = start;
+        let tail = last_chunk.min(8);
         let mut last = tail;
         while left > 0 {
             let s = self.cache.draft.as_mut().unwrap();
@@ -220,17 +237,24 @@ impl Engine {
                 ids[0] = (pos - last) as u32;
                 ids[1] = pos as u32;
                 ids[2] = anchor;
-                check(upload(d.ids.0, ids.as_ptr().cast(), 12))?;
                 let s = self.cache.draft.as_ref().unwrap();
+                // Delay the final draft chunk until the first target token is visible.
                 if pos == start {
-                    d.run(self, s, last_chunk - tail, tail, false)?
+                    d.prefill(self, s, start - last_chunk, last_chunk - tail, 0)?;
+                }
+                check(upload(d.ids.0, ids.as_ptr().cast(), 12))?;
+                if pos == start {
+                    d.run(self, s, last_chunk - tail, tail, Pass::Draft)?
                 } else {
-                    check(replay(s.draft[last - 1].0))?
+                    replay_cached(&s.draft[last - 1], || d.run(self, s, 0, last, Pass::Draft))?
                 }
                 check(download(ids.as_mut_ptr().cast(), d.ids.0, 44))?;
                 let n = (ids[10] as usize).min(max);
                 check(copy_state(self.ids.0, d.ids.0.byte_add(8), 4 * n))?;
-                check(replay(s.verify[n - 2].0))?;
+                replay_cached(&s.verify[n - 2], || {
+                    embed(self.vocab.0, self.ids.0, self.decode.x.0, n as i32);
+                    self.layers_forward(&self.decode, n as i32, Output::Verify)
+                })?;
                 let mut out = [0u32; 8];
                 check(download(out.as_mut_ptr().cast(), self.ids.0, n * 4))?;
                 last = 1;
