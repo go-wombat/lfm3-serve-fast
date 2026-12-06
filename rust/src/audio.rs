@@ -125,10 +125,11 @@ impl Audio {
         gpu: &mut Engine,
         ids: &[u32],
         input: &Input,
+        sampling: Option<crate::gpu::Sampling>,
         limit: usize,
-        emit: impl FnMut(Event) -> Result<()>,
+        emit: impl FnMut(Event) -> Result<bool>,
     ) -> Result<(usize, usize)> {
-        gpu.start_audio(ids.len() + limit)?;
+        gpu.start_audio(ids.len() + limit, sampling)?;
         let mask = if input.speech { 1 } else { 2 };
         let token = gpu.audio_step(ids, &input.rows, mask)?;
         self.finish(gpu, token, *ids.last().unwrap(), mask, limit, emit)
@@ -140,7 +141,7 @@ impl Audio {
         marker: u32,
         mask: i32,
         limit: usize,
-        mut emit: impl FnMut(Event) -> Result<()>,
+        mut emit: impl FnMut(Event) -> Result<bool>,
     ) -> Result<(usize, usize)> {
         let mut mixed = marker == MIXED;
         let mut speaking = marker == SPEECH;
@@ -185,7 +186,12 @@ impl Audio {
                         mixed = true;
                         slots = 6;
                     }
-                    _ => emit(Event::Text(token))?,
+                    _ => {
+                        if !emit(Event::Text(token))? {
+                            count += 1;
+                            break;
+                        }
+                    }
                 }
             }
             if alternate && mixed {
@@ -223,7 +229,7 @@ impl Audio {
         tok: &fastokens::Tokenizer,
         mut rx: tokio::sync::mpsc::Receiver<Result<hyper::body::Bytes>>,
         voice: bool,
-        mut emit: impl FnMut(Event) -> Result<()>,
+        mut emit: impl FnMut(Event) -> Result<bool>,
     ) -> Result<()> {
         let prefix = if voice {
             "<|startoftext|><|im_start|>system\nRespond with interleaved text and audio.<|im_end|>\n<|im_start|>user\n"
@@ -231,7 +237,7 @@ impl Audio {
             "<|startoftext|><|im_start|>system\nPerform live ASR.<|im_end|>\n<|im_start|>assistant\n"
         };
         let mut pending = tok.encode(prefix)?;
-        gpu.start_audio(LIMIT)?;
+        gpu.start_audio(LIMIT, None)?;
         let mut used = 0;
         let mut buf = Vec::new();
         let mut consumed = 0;
@@ -261,7 +267,7 @@ impl Audio {
                 skip -= n;
             }
             if !voice && blocks == 31 {
-                gpu.start_audio(LIMIT)?;
+                gpu.start_audio(LIMIT, None)?;
                 pending = tok.encode(prefix)?;
                 used = 0;
                 blocks = 0;

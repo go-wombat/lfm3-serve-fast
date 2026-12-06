@@ -1,6 +1,6 @@
 use super::http::{self, reply, Reply, Stream};
 use super::{
-    gpu::{Engine, LayerLoop, LIMIT},
+    gpu::{Engine, LayerLoop, Sampling, LIMIT},
     Result,
 };
 use crate::audio::{self, Audio, Event};
@@ -18,7 +18,42 @@ pub struct Chat {
     engine: Engine,
     audio: Option<Audio>,
 }
+fn sampling(d: &Value) -> Result<Option<Sampling>> {
+    let number = |key: &str, default: f32| -> Result<f32> {
+        if d[key].is_null() {
+            return Ok(default);
+        }
+        Ok(d[key]
+            .as_f64()
+            .ok_or("expected numeric sampling parameter")? as f32)
+    };
+    let temperature = number("temperature", 0.)?;
+    let top_p = number("top_p", 1.)?;
+    let penalty = number("repetition_penalty", 1.)?;
+    let k = if d["top_k"].is_null() {
+        0
+    } else {
+        d["top_k"].as_i64().ok_or("expected integer top_k")?
+    };
+    if !(0.0..=2.0).contains(&temperature)
+        || !(0.0..=1.0).contains(&top_p)
+        || !penalty.is_finite()
+        || penalty <= 0.
+        || k < -1
+    {
+        return Err("invalid sampling parameters".into());
+    }
+    let top_k = if k <= 0 { 128 } else { k.min(128) as i32 };
+    Ok((temperature > 0. || penalty != 1.).then_some(Sampling {
+        temperature,
+        top_p,
+        top_k,
+        penalty,
+    }))
+}
 struct Prompt {
+    sampling: Option<Sampling>,
+    stop: Vec<String>,
     audio: Option<audio::Input>,
     ids: Vec<u32>,
     limit: usize,
@@ -102,10 +137,11 @@ impl Session<'_> {
         let (model, context_size) = model(self.audio.is_some());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
-            || d.get("temperature")
-                .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
+            || self.audio.is_none()
+                && d.get("temperature")
+                    .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
         {
-            return Err(format!("expected {model} and temperature 0").into());
+            return Err(format!("invalid model or temperature for {model}").into());
         }
         let mut messages = d["messages"]
             .as_array()
@@ -214,7 +250,18 @@ impl Session<'_> {
         if ids.is_empty() || limit == 0 || limit > context_size.saturating_sub(ids.len()) {
             return Err("invalid length or context exceeded".into());
         }
+        let sampling = if audio.is_some() { sampling(d)? } else { None };
+        let stop = match &d["stop"] {
+            Value::Null => vec![],
+            Value::String(s) => vec![s.clone()],
+            v => serde_json::from_value::<Vec<String>>(v.clone())?,
+        };
+        if stop.iter().any(String::is_empty) {
+            return Err("empty stop sequence".into());
+        }
         Ok(Prompt {
+            sampling,
+            stop,
             audio,
             ids,
             limit,
@@ -347,14 +394,17 @@ impl Chat {
                         let delta = match event {
                             Event::BetweenFrames(a, g) => {
                                 return between_frames(&self.tok, &self.env, Some(jobs), a, g)
+                                    .map(|_| true)
                             }
                             Event::Text(t) => match decoder.step(&self.tok, vec![t])? {
                                 Some(s) => json!({"content":s}),
-                                None => return Ok(()),
+                                None => return Ok(true),
                             },
                             Event::Pcm(p) => json!({"audio":{"data":audio::encode(p,false)?}}),
                         };
-                        stream.event(&json!({"choices":[{"index":0,"delta":delta}]}).to_string())
+                        stream
+                            .event(&json!({"choices":[{"index":0,"delta":delta}]}).to_string())
+                            .map(|_| true)
                     },
                 );
                 if let Err(e) = result {
@@ -418,14 +468,34 @@ impl Session<'_> {
             == "wav";
         send(json!({"role":"assistant"}))?;
         let mut pcm = vec![];
-        let mut emit = |event: Event| -> Result<()> {
+        let mut held = String::new();
+        let mut stopped = false;
+        let mut emit = |event: Event| -> Result<bool> {
             match event {
                 Event::BetweenFrames(a, g) => {
                     return between_frames(self.tok, self.env, self.jobs.as_deref_mut(), a, g)
+                        .map(|_| true)
                 }
                 Event::Text(token) => {
                     if let Some(text) = decoder.step(self.tok, vec![token])? {
-                        out.feed(&text, false, &p, &id, &mut send)?
+                        if p.stop.is_empty() {
+                            out.feed(&text, false, &p, &id, &mut send)?;
+                        } else {
+                            held.push_str(&text);
+                            if let Some(i) = p.stop.iter().filter_map(|s| held.find(s)).min() {
+                                held.truncate(i);
+                                stopped = true;
+                                return Ok(false);
+                            }
+                            // Hold only a suffix that could complete a stop sequence in the next token.
+                            let n = held
+                                .char_indices()
+                                .map(|(i, _)| i)
+                                .find(|&i| p.stop.iter().any(|s| s.starts_with(&held[i..])))
+                                .unwrap_or(held.len());
+                            out.feed(&held[..n], false, &p, &id, &mut send)?;
+                            held.drain(..n);
+                        }
                     }
                 }
                 Event::Pcm(samples) => {
@@ -436,21 +506,21 @@ impl Session<'_> {
                     }
                 }
             }
-            Ok(())
+            Ok(!stopped)
         };
         if let (Some(a), Some(input)) = (&mut self.audio, &p.audio) {
-            (count, audio_tokens) = a.generate(self.engine, &p.ids, input, p.limit, &mut emit)?;
+            (count, audio_tokens) =
+                a.generate(self.engine, &p.ids, input, p.sampling, p.limit, &mut emit)?;
         } else {
             self.engine.generate(&p.ids, p.limit, |token| {
                 count += 1;
-                emit(Event::Text(token))?;
-                Ok(true)
+                emit(Event::Text(token))
             })?;
         }
-        out.feed("", true, &p, &id, &mut send)?;
+        out.feed(&held, true, &p, &id, &mut send)?;
         let finish = if !out.calls.is_empty() {
             "tool_calls"
-        } else if count == p.limit {
+        } else if count == p.limit && !stopped {
             "length"
         } else {
             "stop"

@@ -70,6 +70,18 @@ extern "C" {
         n: i32,
     );
     fn pack_vocabulary(vocab: P, codes: P, scale: P) -> i32;
+    fn remember(ids: P, n: i32, seen: P);
+    fn sample_text(
+        scores: P,
+        ids: P,
+        out: P,
+        seen: P,
+        penalty: f32,
+        temp: f32,
+        k: i32,
+        p: f32,
+        draw: f32,
+    );
     fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32, mask: i32);
     fn advance(pos: P, n: i32);
 }
@@ -256,8 +268,17 @@ enum Output {
     Token(i32),
 }
 
+#[derive(Clone, Copy)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub penalty: f32,
+}
 #[derive(Default)]
 struct Cache {
+    sampling: Option<Sampling>,
+    seen: Option<Buf>,
     lazy: bool,
     checkpoints: [Checkpoint; 2],
     graph: Option<Graph>,
@@ -572,6 +593,20 @@ impl Engine {
                 n,
                 mask,
             );
+            if let Some(s) = self.cache.sampling {
+                let seen = self.cache.seen.as_ref().map_or(null_mut(), |b| b.0);
+                sample_text(
+                    self.scores.0,
+                    work.scratch.0,
+                    self.ids.0,
+                    seen,
+                    s.penalty,
+                    s.temperature,
+                    s.top_k,
+                    s.top_p,
+                    rand::random(),
+                );
+            }
         } else {
             advance(self.pos.0, n)
         }
@@ -728,8 +763,16 @@ impl Engine {
         self.pos = pos;
         result
     }
-    pub fn start_audio(&mut self, length: usize) -> Result<()> {
+    pub fn start_audio(&mut self, length: usize, sampling: Option<Sampling>) -> Result<()> {
         self.prepare(length, length)?;
+        self.cache.sampling = sampling;
+        self.cache.seen = if sampling.is_some_and(|s| s.penalty != 1.0) {
+            let b = Buf::new(128000 * 4)?;
+            b.zero()?;
+            Some(b)
+        } else {
+            None
+        };
         for checkpoint in &mut self.cache.checkpoints {
             checkpoint.prefix.clear();
         }
@@ -754,6 +797,9 @@ impl Engine {
             unsafe {
                 check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
                 embed(self.vocab.0, self.ids.0, w.x.0, chunk.len() as i32);
+                if let Some(seen) = &self.cache.seen {
+                    remember(self.ids.0, chunk.len() as i32, seen.0);
+                }
                 for (i, &id) in chunk.iter().enumerate() {
                     if id == 125031 {
                         let row = rows.next().ok_or("missing audio embeddings")?;

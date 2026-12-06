@@ -78,7 +78,6 @@ extern "C" int unmap_kv(void *addr, size_t bytes) {
 extern "C" void free_kv(void *addr, size_t bytes) {
   cuMemAddressFree(reinterpret_cast<CUdeviceptr>(addr), bytes);
 }
-
 extern "C" int alloc(void **p, size_t n) {
   CHECK(cudaMalloc(p, n));
   return 0;
@@ -303,6 +302,48 @@ __global__ void best(const float *s, const int *ids, int *id, int *pos, int n) {
   *id = ids[k];
   *pos += n;
 }
+constexpr int shortlist_offset = 16000;
+__global__ void remember_tokens(const int *ids, int n, int *seen) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < n) atomicExch(seen + ids[i], 1);
+}
+extern "C" void remember(const int *ids, int n, int *seen) {
+  remember_tokens<<<(n+255)/256,256,0,stream>>>(ids,n,seen);
+}
+// Sample from the same Q6-rescored shortlist as greedy decoding.
+__global__ void sample_text_kernel(const float *scores, const int *ids, int *out,
+                                   const int *seen, float penalty, float temp,
+                                   int k, float p, float draw) {
+  using Sort = cub::BlockRadixSort<float,128,1,int>;
+  __shared__ Sort::TempStorage tmp;
+  __shared__ float prob[128];
+  __shared__ int tokens[128];
+  int t = threadIdx.x, id[1] = {ids[t]};
+  float x = scores[t];
+  if (seen && seen[id[0]]) x = x < 0 ? x * penalty : x / penalty;
+  float key[1] = {x};
+  Sort(tmp).SortDescending(key,id);
+  tokens[t] = id[0];
+  prob[t] = key[0];
+  __syncthreads();
+  if (t) return;
+  if (temp == 0) { *out = tokens[0]; return; }
+  float best = prob[0], total = 0;
+  for (int i=0;i<k;i++) {
+    total += expf((prob[i]-best)/temp);
+    prob[i] = total;
+  }
+  int last = 0;
+  while (last+1 < k && prob[last] < p*total) ++last;
+  float target = draw*prob[last];
+  int i = 0;
+  while (i < last && prob[i] <= target) ++i;
+  *out = tokens[i];
+}
+extern "C" void sample_text(const float *scores, const int *ids, int *out,
+                            const int *seen, float penalty, float temp, int k, float p, float draw) {
+  sample_text_kernel<<<1,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,penalty,temp,k,p,draw);
+}
 __global__ void mask_audio(float *s, int mode) {
   s[125031] = s[125032] = -INFINITY;
   if (mode >= 2) s[125012] = s[125015] = -INFINITY;
@@ -312,7 +353,7 @@ extern "C" void head(const U *w, const U *codes, const float *scale, const B *x,
                      float *s, int *tmp, int *id, int *pos, int n, int mask) {
   rank_rows<<<8000, 128, 0, stream>>>(codes, scale, x, s);
   if (mask) mask_audio<<<1, 1, 0, stream>>>(s, mask);
-  int *a = tmp, *b = tmp + 16000;
+  int *a = tmp, *b = tmp + shortlist_offset;
   select_rows<<<125, 128, 0, stream>>>(s, nullptr, a, 128000);
   select_rows<<<16, 128, 0, stream>>>(s, a, b, 16000);
   select_rows<<<2, 128, 0, stream>>>(s, b, a, 2048);
