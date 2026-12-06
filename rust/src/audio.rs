@@ -1,6 +1,6 @@
 mod signal;
 use crate::{
-    gpu::{audio_memory, AudioRows, Engine, SpeechSampler, SpeechTable},
+    gpu::{audio_memory, AudioRows, DepthInputs, Engine, SpeechSampler, SpeechTable},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -20,6 +20,7 @@ const EOS: u32 = 124900;
 type Codes = [i64; 12];
 pub struct Audio {
     encoder: Session,
+    depth_inputs: DepthInputs,
     depth: Session,
     codec: Session,
     table: SpeechTable,
@@ -48,6 +49,7 @@ impl Audio {
             #[cfg(target_arch = "x86_64")]
             let mut builder = builder
                 .with_execution_providers([ort::ep::CUDA::default()
+                    .with_cuda_graph(name == "depth_decoder")
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                     .build()
                     .error_on_failure()])
@@ -58,9 +60,11 @@ impl Audio {
             let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
             Ok(builder.commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
         };
+        let depth = open("depth_decoder")?;
         Ok(Self {
             encoder: open("audio_encoder")?,
-            depth: open("depth_decoder")?,
+            depth_inputs: DepthInputs::new(&depth)?,
+            depth,
             codec: open("codec_decoder")?,
             table: SpeechTable::load(&std::fs::read(root.join("codebook.bf16"))?)?,
         })
@@ -135,19 +139,10 @@ impl Audio {
         order.shuffle(&mut rng);
         let mut codes = [0i64; 12];
         let mut masked = [true; 12];
-        let mut binding = self.depth.create_binding()?;
-        sampler.bind_hidden(gpu, &mut binding, self.depth.inputs()[0].name())?;
-        binding.bind_output_to_device(self.depth.outputs()[0].name(), &audio_memory()?)?;
+        self.depth_inputs.hidden(gpu)?;
         for group in order.chunks_exact(4) {
-            binding.bind_input(
-                self.depth.inputs()[1].name(),
-                &Tensor::from_array(([1, 12], codes.to_vec()))?,
-            )?;
-            binding.bind_input(
-                self.depth.inputs()[2].name(),
-                &Tensor::from_array(([1, 12], masked.to_vec()))?,
-            )?;
-            let out = self.depth.run_binding(&binding)?;
+            self.depth_inputs.update(&codes, &masked)?;
+            let out = self.depth.run_binding(&self.depth_inputs.binding)?;
             let drawn = sampler.draw(&out[0], frame, group.try_into()?)?;
             for (&b, id) in group.iter().zip(drawn) {
                 let b = b as usize;

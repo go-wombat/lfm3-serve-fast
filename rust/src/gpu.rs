@@ -682,40 +682,86 @@ pub fn audio_memory() -> Result<ort::memory::MemoryInfo> {
     )?)
 }
 
+// CUDA graph replay requires the same device addresses for the whole session.
+pub struct DepthInputs {
+    pub binding: ort::session::IoBinding,
+    hidden: ort::value::Tensor<f32>,
+    codes: ort::value::Tensor<i64>,
+    masked: ort::value::Tensor<bool>,
+    _allocator: ort::memory::Allocator,
+}
+impl DepthInputs {
+    pub fn new(session: &ort::session::Session) -> Result<Self> {
+        use ort::value::Tensor;
+        let allocator = ort::memory::Allocator::new(session, audio_memory()?)?;
+        let hidden = Tensor::new(&allocator, [1usize, 2048])?;
+        let codes = Tensor::new(&allocator, [1usize, 12])?;
+        let masked = Tensor::new(&allocator, [1usize, 12])?;
+        let mut binding = session.create_binding()?;
+        binding.bind_input(session.inputs()[0].name(), &hidden)?;
+        binding.bind_input(session.inputs()[1].name(), &codes)?;
+        binding.bind_input(session.inputs()[2].name(), &masked)?;
+        binding.bind_output(
+            session.outputs()[0].name(),
+            Tensor::<f32>::new(&allocator, [1usize, 12, 2017])?,
+        )?;
+        Ok(Self {
+            binding,
+            hidden,
+            codes,
+            masked,
+            _allocator: allocator,
+        })
+    }
+    pub fn hidden(&mut self, gpu: &Engine) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        check(unsafe { speech_hidden(gpu.decode.y.0, self.hidden.data_ptr_mut()) })?;
+        #[cfg(target_arch = "aarch64")]
+        self.hidden
+            .try_extract_tensor_mut::<f32>()?
+            .1
+            .copy_from_slice(&gpu.hidden()?);
+        Ok(())
+    }
+    pub fn update(&mut self, codes: &[i64; 12], masked: &[bool; 12]) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            check(upload(
+                self.codes.data_ptr_mut(),
+                codes.as_ptr().cast(),
+                std::mem::size_of_val(codes),
+            ))?;
+            check(upload(
+                self.masked.data_ptr_mut(),
+                masked.as_ptr().cast(),
+                std::mem::size_of_val(masked),
+            ))?;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.codes
+                .try_extract_tensor_mut::<i64>()?
+                .1
+                .copy_from_slice(codes);
+            self.masked
+                .try_extract_tensor_mut::<bool>()?
+                .1
+                .copy_from_slice(masked);
+        }
+        Ok(())
+    }
+}
+
 pub struct SpeechSampler {
     last: Buf,
     scratch: Buf,
-    #[cfg(target_arch = "x86_64")]
-    hidden: Buf,
 }
 impl SpeechSampler {
     pub fn new() -> Result<Self> {
         Ok(Self {
             last: Buf::new(12 * 2017 * 4)?,
             scratch: Buf::new(16)?,
-            #[cfg(target_arch = "x86_64")]
-            hidden: Buf::new(2048 * 4)?,
         })
-    }
-    pub fn bind_hidden(
-        &mut self,
-        gpu: &Engine,
-        binding: &mut ort::session::IoBinding,
-        name: &str,
-    ) -> Result<()> {
-        #[cfg(target_arch = "x86_64")]
-        let h = unsafe {
-            check(speech_hidden(gpu.decode.y.0, self.hidden.0))?;
-            ort::value::TensorRefMut::<f32>::from_raw(
-                audio_memory()?,
-                self.hidden.0,
-                ort::value::Shape::new([1, 2048]),
-            )?
-        };
-        #[cfg(target_arch = "aarch64")]
-        let h = ort::value::Tensor::from_array(([1, 2048], gpu.hidden()?))?;
-        binding.bind_input(name, &h)?;
-        Ok(())
     }
     pub fn draw(
         &mut self,
