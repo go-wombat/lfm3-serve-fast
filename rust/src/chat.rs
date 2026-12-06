@@ -61,15 +61,45 @@ impl Chat {
             engine: Engine::load(model, looping)?,
         })
     }
-    fn model(&self) -> (&'static str, usize) {
-        if self.audio.is_some() {
-            (audio::MODEL, audio::LIMIT)
-        } else {
-            (MODEL, LIMIT)
-        }
+}
+struct Session<'a> {
+    tok: &'a Tokenizer,
+    env: &'a Environment<'static>,
+    engine: &'a mut Engine,
+    audio: Option<&'a mut Audio>,
+    jobs: Option<&'a mut http::Jobs>,
+}
+fn between_frames(
+    tok: &Tokenizer,
+    env: &Environment<'static>,
+    jobs: Option<&mut http::Jobs>,
+    audio: &mut Audio,
+    engine: &mut Engine,
+) -> Result<()> {
+    if let Some((data, tx)) = jobs.and_then(http::Jobs::short) {
+        engine.during_speech(|engine| {
+            Session {
+                tok,
+                env,
+                engine,
+                audio: Some(audio),
+                jobs: None,
+            }
+            .handle(data, tx)
+        })?;
     }
+    Ok(())
+}
+fn model(audio: bool) -> (&'static str, usize) {
+    if audio {
+        (audio::MODEL, audio::LIMIT)
+    } else {
+        (MODEL, LIMIT)
+    }
+}
+impl Session<'_> {
     fn prompt(&mut self, d: &Value) -> Result<Prompt> {
-        let (model, context_size) = self.model();
+        let (model, context_size) = model(self.audio.is_some());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
             || d.get("temperature")
@@ -282,8 +312,15 @@ impl Output {
 }
 impl Chat {
     pub fn serve(mut self, addr: &str) -> Result<()> {
-        http::serve(addr, self.model(), |d, tx| match d {
-            http::Input::Chat(d) => self.handle(d, tx),
+        http::serve(addr, model(self.audio.is_some()), |d, tx, jobs| match d {
+            http::Input::Chat(d) => Session {
+                tok: &self.tok,
+                env: &self.env,
+                engine: &mut self.engine,
+                audio: self.audio.as_mut(),
+                jobs: Some(jobs),
+            }
+            .handle(d, tx),
             http::Input::Live(rx, voice) => {
                 let stream = Stream::start(tx)?;
                 let mut decoder = DecodeStream::new(Vec::new(), false);
@@ -294,6 +331,9 @@ impl Chat {
                     voice,
                     |event| {
                         let delta = match event {
+                            Event::BetweenFrames(a, g) => {
+                                return between_frames(&self.tok, &self.env, Some(jobs), a, g)
+                            }
                             Event::Text(t) => match decoder.step(&self.tok, vec![t])? {
                                 Some(s) => json!({"content":s}),
                                 None => return Ok(()),
@@ -310,6 +350,8 @@ impl Chat {
             }
         })
     }
+}
+impl Session<'_> {
     fn handle(&mut self, d: Value, tx: Reply) -> Result<()> {
         let p = match self.prompt(&d) {
             Ok(p) => p,
@@ -336,7 +378,7 @@ impl Chat {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let model = self.model().0;
+        let model = model(self.audio.is_some()).0;
         let chunk = |choices: Value| json!({"id":id,"created":created,"model":model,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
             if let Some(w) = stream {
@@ -359,8 +401,11 @@ impl Chat {
         let mut pcm = vec![];
         let mut emit = |event: Event| -> Result<()> {
             match event {
+                Event::BetweenFrames(a, g) => {
+                    return between_frames(self.tok, self.env, self.jobs.as_deref_mut(), a, g)
+                }
                 Event::Text(token) => {
-                    if let Some(text) = decoder.step(&self.tok, vec![token])? {
+                    if let Some(text) = decoder.step(self.tok, vec![token])? {
                         out.feed(&text, false, &p, &id, &mut send)?
                     }
                 }
@@ -375,7 +420,7 @@ impl Chat {
             Ok(())
         };
         if let (Some(a), Some(input)) = (&mut self.audio, &p.audio) {
-            count = a.generate(&mut self.engine, &p.ids, input, p.limit, &mut emit)?;
+            count = a.generate(self.engine, &p.ids, input, p.limit, &mut emit)?;
         } else {
             self.engine.generate(&p.ids, p.limit, |token| {
                 count += 1;

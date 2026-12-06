@@ -23,6 +23,40 @@ pub enum Input {
 }
 type Job = (Input, Reply);
 
+pub struct Jobs {
+    queue: mpsc::Receiver<Job>,
+    held: Option<Job>,
+}
+impl Jobs {
+    // Leave long or streaming work in FIFO order. Only short, text-output
+    // requests can borrow the GPU between speech frames.
+    pub fn short(&mut self) -> Option<(Value, Reply)> {
+        if self.held.is_some() {
+            return None;
+        }
+        let job = self.queue.try_recv().ok()?;
+        match job {
+            (Input::Chat(d), tx)
+                if d["stream"] != true
+                    && !d["modalities"]
+                        .as_array()
+                        .is_some_and(|m| m.iter().any(|x| x == "audio"))
+                    && d.get("max_completion_tokens")
+                        .or_else(|| d.get("max_tokens"))
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n <= 256)
+                    && !tx.is_closed() =>
+            {
+                Some((d, tx))
+            }
+            other => {
+                self.held = Some(other);
+                None
+            }
+        }
+    }
+}
+
 fn json_response(status: u16, value: Value) -> HttpResponse {
     Response::builder()
         .status(status)
@@ -135,14 +169,14 @@ async fn route(
 pub fn serve(
     addr: &str,
     model: (&'static str, usize),
-    mut handle: impl FnMut(Input, Reply) -> Result<()>,
+    mut handle: impl FnMut(Input, Reply, &mut Jobs) -> Result<()>,
 ) -> Result<()> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
-    let (jobs, mut queue) = mpsc::channel::<Job>(16);
+    let (jobs, queue) = mpsc::channel::<Job>(16);
     let network = std::thread::spawn(move || {
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -163,9 +197,10 @@ pub fn serve(
         })
     });
     eprintln!("LFM3 ready on {addr}");
-    while let Some((data, tx)) = queue.blocking_recv() {
+    let mut jobs = Jobs { queue, held: None };
+    while let Some((data, tx)) = jobs.held.take().or_else(|| jobs.queue.blocking_recv()) {
         if !tx.is_closed() {
-            if let Err(e) = handle(data, tx) {
+            if let Err(e) = handle(data, tx, &mut jobs) {
                 eprintln!("{e}");
             }
         }

@@ -27,6 +27,7 @@ pub struct Input {
     pub speech: bool,
 }
 pub enum Event<'a> {
+    BetweenFrames(&'a mut Audio, &'a mut Engine),
     Text(u32),
     Pcm(&'a [i16]),
 }
@@ -223,7 +224,7 @@ impl Audio {
     }
     fn finish(
         &mut self,
-        gpu: &Engine,
+        gpu: &mut Engine,
         mut token: u32,
         marker: u32,
         mask: i32,
@@ -277,6 +278,9 @@ impl Audio {
             }
             count += 1;
             if count < limit {
+                if token == OUTPUT {
+                    emit(Event::BetweenFrames(self, gpu))?;
+                }
                 token = gpu.audio_step(&[token], &row, mask)?;
             }
         }

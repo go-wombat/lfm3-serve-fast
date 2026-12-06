@@ -644,6 +644,16 @@ impl Engine {
 // Audio replaces selected embedding rows. Identical placeholder IDs can refer
 // to different recordings, so never share text prefix snapshots across turns.
 impl Engine {
+    // At a speech frame boundary the next embedding is on the host. The
+    // suspended turn only needs its attention/convolution state and position.
+    pub fn during_speech(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let pos = std::mem::replace(&mut self.pos, Buf::new(4)?);
+        let cache = std::mem::take(&mut self.cache);
+        let result = run(self);
+        self.cache = cache;
+        self.pos = pos;
+        result
+    }
     pub fn start_audio(&mut self, length: usize) -> Result<()> {
         self.prepare(length, length)?;
         for checkpoint in &mut self.cache.checkpoints {
