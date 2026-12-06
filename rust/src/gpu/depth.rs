@@ -181,7 +181,7 @@ impl Depth {
             }
         }
         let mut order: [i32; 12] = std::array::from_fn(|i| i as i32);
-        order.shuffle(&mut rand::thread_rng());
+        order.shuffle(&mut rand::rng());
         // First 12 entries are known codes (-1 for masked), last four select the heads.
         let mut ids = [-1i32; 16];
         for group in order.chunks_exact(4) {

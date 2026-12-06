@@ -5,7 +5,7 @@ use super::{
 };
 use crate::audio::{self, Audio, Event};
 use fastokens::{DecodeStream, Tokenizer};
-use minijinja::{context, Environment};
+use minijinja::{context, value::Serde, Environment};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -233,7 +233,7 @@ impl Session<'_> {
         } else if self.audio.is_some() && think {
             marker = "<think>";
         }
-        let text=self.env.get_template("chat")?.render(context!{messages=>&messages,tools=>tools,bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix+marker;
+        let text=self.env.get_template("chat")?.render(context!{messages=>Serde(&messages),tools=>Serde(&tools),bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix+marker;
         let mut ids = self.tok.encode(&text)?;
         let audio = self
             .audio
