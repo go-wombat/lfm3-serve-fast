@@ -131,34 +131,6 @@ __global__ void store(const B *v, B *dst, const int *p) {
   int j = blockIdx.x * 256 + threadIdx.x;
   dst[*p * 512 + j] = v[j];
 }
-__global__ void att(const B *q, const B *kv, float *parts, const int *pos,
-                    bool local, int splits, int cap) {
-  int r = blockIdx.x * 4 + threadIdx.x / 32, j = threadIdx.x % 32, t = r / 16,
-      h = r % 16;
-  float x[4], a[4] = {}, m = -INFINITY, z = 0;
-  for (int b = 0; b < 4; b++)
-    x[b] = q[r * 128 + j + b * 32];
-  int end = *pos + (local ? t + 1 : 7), begin = local ? max(0, end - 256) : 0;
-  for (int p = begin + blockIdx.y; p < end; p += splits) {
-    auto k = kv + p * 512 + h / 4 * 128 + j;
-    float v = 0;
-    for (int b = 0; b < 4; b++)
-      v += x[b] * float(k[b * 32]);
-    v = warp_sum(v) * 0.08838834765f;
-    float next = fmaxf(m, v), old = __expf(m - next), f = __expf(v - next);
-    m = next;
-    z = z * old + f;
-    for (int b = 0; b < 4; b++)
-      a[b] = a[b] * old + f * float(k[cap * 512 + b * 32]);
-  }
-  auto o = parts + (r * splits + blockIdx.y) * 130;
-  for (int b = 0; b < 4; b++)
-    o[j + b * 32] = a[b];
-  if (!j) {
-    o[128] = m;
-    o[129] = z;
-  }
-}
 __global__ void combine(const float *p, B *y, int n) {
   int r = blockIdx.x, j = threadIdx.x;
   p += r * n * 130;
@@ -290,8 +262,12 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     rot<<<dim3(16, 7), 64, 0, stream>>>(d->q, l.qn, nullptr, id + 1, 16);
     kv(d->u, 7, id + 1);
     int splits = i == 3 ? 32 : 8;
-    att<<<dim3(28, splits), 128, 0, stream>>>(d->q, cache, d->parts, id + 1,
-                                              i < 3, splits, cap);
+    if (i == 3)
+      attend<4, true><<<dim3(1, 7, splits), 128, 0, stream>>>(
+          d->q, cache, d->parts, id + 1, cap, false, splits);
+    else
+      attend<1><<<dim3(4, 7, splits), 128, 0, stream>>>(
+          d->q, cache, d->parts, id + 1, cap, true, splits);
     combine<<<112, 128, 0, stream>>>(d->parts, d->u, splits);
     mm(l.o, d->u, d->a, 7, 2048, 2048);
     add<<<56, 256, 0, stream>>>(d->x, d->a);

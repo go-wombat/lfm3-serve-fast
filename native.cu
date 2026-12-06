@@ -777,15 +777,16 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
     dest[cap * 512 + j + 64] = src[j + 64];
   }
 }
+// Schedule neighboring tokens on the same KV partition for L2 reuse.
 // A long-context warp loads each KV row once for four query heads.
 // Short windows use one head per warp to keep more warps active.
-template <int heads>
+template <int heads, bool full_block = false>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
   int h = (blockIdx.x * 4 + threadIdx.x / 32) * heads, l = threadIdx.x % 32,
-      p = *pos + blockIdx.z;
-  q += blockIdx.z * 2048;
-  parts += blockIdx.z * 16 * splits * 130;
+      p = *pos + (full_block ? gridDim.y - 1 : blockIdx.y);
+  q += blockIdx.y * 2048;
+  parts += blockIdx.y * 16 * splits * 130;
   float x[heads][4], a[heads][4] = {}, m[heads], z[heads] = {};
   for (int t = 0; t < heads; t++) {
     m[t] = -INFINITY;
@@ -793,7 +794,7 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
       x[t][j] = q[(h + t) * 128 + l + 32 * j];
   }
   int first = local ? max(0, p - 255) : 0;
-  for (int i = first + int(blockIdx.y); i <= p; i += splits) {
+  for (int i = first + int(blockIdx.z); i <= p; i += splits) {
     const B *k = kv + (local ? i % cap : i) * 512 + h / 4 * 128 + l;
     float key[4], value[4];
     for (int j = 0; j < 4; j++) {
@@ -815,7 +816,7 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
     }
   }
   for (int t = 0; t < heads; t++) {
-    float *r = parts + ((h + t) * splits + blockIdx.y) * 130;
+    float *r = parts + ((h + t) * splits + blockIdx.z) * 130;
     if (!l) {
       r[128] = m[t];
       r[129] = z[t];
@@ -863,10 +864,10 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
   if (!local && cap >= 4096)
-    attend<4><<<dim3(1, splits, n), 128, 0, stream>>>(q, kv, parts, pos, cap,
+    attend<4><<<dim3(1, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    false, splits);
   else
-    attend<1><<<dim3(4, splits, n), 128, 0, stream>>>(q, kv, parts, pos, cap,
+    attend<1><<<dim3(4, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    local, splits);
   merge<<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits);
 }
