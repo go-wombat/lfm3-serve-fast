@@ -29,6 +29,7 @@ extern "C" {
     fn rms_norm(x: P, w: P, y: P, n: i32, add: i32);
     fn residual_norm(x: P, w: P, residual: P, next: P, n: i32);
     fn embed(w: P, ids: P, y: P, n: i32);
+    fn embed_speech(table: P, ids: *const i64, y: P);
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
     fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
@@ -641,10 +642,20 @@ impl Engine {
     }
 }
 
+pub struct SpeechTable(Buf);
+impl SpeechTable {
+    pub fn load(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 12 * 2017 * 4096 {
+            return Err("wrong speech codebook size".into());
+        }
+        Ok(Self(Buf::load(bytes)?))
+    }
+}
+
 // Audio replaces selected embedding rows. Identical placeholder IDs can refer
 // to different recordings, so never share text prefix snapshots across turns.
 impl Engine {
-    // At a speech frame boundary the next embedding is on the host. The
+    // At a speech frame boundary the next codes are on the host. The
     // suspended turn only needs its attention/convolution state and position.
     pub fn during_speech(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let pos = std::mem::replace(&mut self.pos, Buf::new(4)?);
@@ -704,6 +715,13 @@ impl Engine {
                     check(copy_state(self.decode.y.0, w.y.0, 4096))?;
                 }
             }
+        }
+        self.token()
+    }
+    pub fn speech_step(&self, table: &SpeechTable, codes: &[i64; 12], mask: i32) -> Result<u32> {
+        unsafe {
+            embed_speech((table.0).0, codes.as_ptr(), self.decode.x.0);
+            self.layers_forward(&self.decode, 1, true, mask)?;
         }
         self.token()
     }

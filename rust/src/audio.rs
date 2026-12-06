@@ -1,5 +1,8 @@
 mod signal;
-use crate::{gpu::Engine, Result};
+use crate::{
+    gpu::{Engine, SpeechTable},
+    Result,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use half::bf16;
 use ort::{session::Session, value::Tensor};
@@ -20,7 +23,7 @@ pub struct Audio {
     encoder: Session,
     depth: Session,
     codec: Session,
-    table: Vec<bf16>,
+    table: SpeechTable,
 }
 pub struct Input {
     pub rows: Vec<bf16>,
@@ -54,21 +57,13 @@ impl Audio {
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "aarch64")]
             let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
-            Ok(builder
-                .commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
+            Ok(builder.commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
         };
-        let bytes = std::fs::read(root.join("codebook.bf16"))?;
-        if bytes.len() != 12 * 2017 * 4096 {
-            return Err("wrong speech codebook size".into());
-        }
         Ok(Self {
             encoder: open("audio_encoder")?,
             depth: open("depth_decoder")?,
             codec: open("codec_decoder")?,
-            table: bytes
-                .chunks_exact(2)
-                .map(|b| bf16::from_le_bytes([b[0], b[1]]))
-                .collect(),
+            table: SpeechTable::load(&std::fs::read(root.join("codebook.bf16"))?)?,
         })
     }
     fn features(&mut self, mel: Vec<f32>) -> Result<Vec<bf16>> {
@@ -139,16 +134,6 @@ impl Audio {
             return Err("unmatched audio".into());
         }
         Ok(Input { rows, speech })
-    }
-    fn embedding(&self, codes: &Codes) -> Vec<bf16> {
-        let mut v = vec![0f32; 2048];
-        for (b, &code) in codes.iter().enumerate() {
-            let off = (b * 2017 + code as usize) * 2048;
-            for (x, y) in v.iter_mut().zip(&self.table[off..off + 2048]) {
-                *x += y.to_f32()
-            }
-        }
-        v.into_iter().map(bf16::from_f32).collect()
     }
     fn frame(&mut self, h: Vec<f32>, history: &[Codes]) -> Result<Codes> {
         let mut rng = rand::thread_rng();
@@ -248,7 +233,7 @@ impl Audio {
         let mut sent = 0;
         let mut count = 0;
         while count < limit {
-            let mut row = vec![];
+            let mut speech_codes = None;
             let alternate = mixed;
             if speaking {
                 let codes = self.frame(gpu.hidden()?, &frames)?;
@@ -261,8 +246,7 @@ impl Audio {
                         emit(Event::Pcm(&self.pcm(&frames, &mut sent, false)?))?;
                     }
                 }
-                row = self.embedding(&codes);
-                token = OUTPUT;
+                speech_codes = Some(codes);
             } else {
                 match token {
                     EOS => break,
@@ -288,10 +272,12 @@ impl Audio {
             }
             count += 1;
             if count < limit {
-                if token == OUTPUT {
+                token = if let Some(codes) = speech_codes {
                     emit(Event::BetweenFrames(self, gpu))?;
-                }
-                token = gpu.audio_step(&[token], &row, mask)?;
+                    gpu.speech_step(&self.table, &codes, mask)?
+                } else {
+                    gpu.audio_step(&[token], &[], mask)?
+                };
             }
         }
         if !frames.is_empty() {

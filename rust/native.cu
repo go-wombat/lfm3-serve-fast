@@ -192,6 +192,19 @@ __global__ void get_rows(const U *w, const int *ids, B *y) {
 extern "C" void embed(const U *w, const int *ids, B *y, int n) {
   get_rows<<<dim3(n, 8), 256, 0, stream>>>(w, ids, y);
 }
+struct SpeechCodes { int id[12]; };
+__global__ void sum_speech(const B *table, SpeechCodes codes, B *out) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float sum = 0;
+  for (int b = 0; b < 12; ++b)
+    sum += float(table[(b * 2017 + codes.id[b]) * 2048 + i]);
+  out[i] = B(sum);
+}
+extern "C" void embed_speech(const B *table, const long long *ids, B *out) {
+  SpeechCodes codes;
+  for (int b = 0; b < 12; ++b) codes.id[b] = int(ids[b]);
+  sum_speech<<<8, 256, 0, stream>>>(table, codes, out);
+}
 // Fit the same four-level INT2 ranking table as the original QAD server.
 // Only 128 selected rows are read from the GPU Q6_K vocabulary per token.
 #include <cub/block/block_radix_sort.cuh>
