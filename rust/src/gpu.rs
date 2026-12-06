@@ -281,7 +281,7 @@ struct Cache {
     lazy: bool,
     checkpoints: [Checkpoint; 2],
     graph: Option<Graph>,
-    speech_graph: Option<Graph>,
+    audio_graph: Option<Graph>,
     states: Vec<Buf>,
     capacity: usize,
 }
@@ -580,36 +580,39 @@ impl Engine {
             rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);
         }
         if let Output::Token(mask) = output_kind {
-            head(
-                self.vocab.0,
-                self.codes.0,
-                self.scale.0,
-                y,
-                self.scores.0,
-                work.scratch.0,
-                self.ids.0,
-                self.pos.0,
-                n,
-                mask,
-            );
-            if let Some(s) = self.cache.sampling {
-                let seen = self.cache.seen.as_ref().map_or(null_mut(), |b| b.0);
-                sample_text(
-                    self.scores.0,
-                    work.scratch.0,
-                    self.ids.0,
-                    seen,
-                    s.penalty,
-                    s.temperature,
-                    s.top_k,
-                    s.top_p,
-                    rand::random(),
-                );
-            }
+            self.score(work, n, mask);
         } else {
             advance(self.pos.0, n)
         }
         Ok(())
+    }
+    unsafe fn score(&self, work: &Workspace, n: i32, mask: i32) {
+        head(
+            self.vocab.0,
+            self.codes.0,
+            self.scale.0,
+            work.y.0,
+            self.scores.0,
+            work.scratch.0,
+            self.ids.0,
+            self.pos.0,
+            n,
+            mask,
+        );
+        if let Some(s) = self.cache.sampling {
+            let seen = self.cache.seen.as_ref().map_or(null_mut(), |b| b.0);
+            sample_text(
+                self.scores.0,
+                work.scratch.0,
+                self.ids.0,
+                seen,
+                s.penalty,
+                s.temperature,
+                s.top_k,
+                s.top_p,
+                rand::random(),
+            );
+        }
     }
     fn token(&self) -> Result<u32> {
         let mut id = 0;
@@ -768,11 +771,30 @@ impl Engine {
         }
         Ok(())
     }
-    pub fn audio_step(&self, ids: &[u32], rows: &[AudioRows], mask: i32) -> Result<u32> {
+    // Text and speech both supply an embedding in decode.x. Capture the shared
+    // backbone once. Masks and random sampling change between steps.
+    unsafe fn audio_decode(&mut self, mask: Option<i32>) -> Result<()> {
+        if self.cache.audio_graph.is_none() {
+            check(begin_graph())?;
+            self.layers_forward(&self.decode, 1, Output::Hidden)?;
+            let mut graph = null_mut();
+            check(end_graph(&mut graph))?;
+            self.cache.audio_graph = Some(Graph(graph));
+        }
+        check(replay(self.cache.audio_graph.as_ref().unwrap().0))?;
+        if let Some(mask) = mask {
+            // The graph has already advanced the position.
+            self.score(&self.decode, 0, mask);
+        }
+        Ok(())
+    }
+    pub fn audio_step(&mut self, ids: &[u32], rows: &[AudioRows], mask: i32) -> Result<u32> {
         let mut rows = rows
             .iter()
             .flat_map(|r| (0..r.len).map(move |i| r.buf.0.wrapping_byte_add(i * 4096)));
-        for chunk in ids.chunks(CHUNK) {
+        let chunks = ids.chunks(CHUNK);
+        let last = chunks.len() - 1;
+        for (index, chunk) in chunks.enumerate() {
             let extra = if chunk.len() > 32 {
                 Some(Workspace::new(chunk.len())?)
             } else {
@@ -791,6 +813,14 @@ impl Engine {
                         check(copy_state(w.x.0.byte_add(i * 4096), row, 4096))?;
                     }
                 }
+                if index != last {
+                    self.layers_forward(w, chunk.len() as i32, Output::CacheOnly)?;
+                    continue;
+                }
+                if chunk.len() == 1 {
+                    self.audio_decode(Some(mask))?;
+                    continue;
+                }
                 self.layers_forward(w, chunk.len() as i32, Output::Token(mask))?;
                 if extra.is_some() {
                     check(copy_state(self.decode.y.0, w.y.0, 4096))?;
@@ -808,20 +838,10 @@ impl Engine {
     ) -> Result<Option<u32>> {
         unsafe {
             embed_speech(depth.table.0, codes.as_ptr(), self.decode.x.0);
+            self.audio_decode((!next_is_speech).then_some(mask))?;
             if next_is_speech {
-                // The depth decoder consumes the normalized hidden state directly.
-                // Skip vocabulary scoring and the host token read between audio frames.
-                if self.cache.speech_graph.is_none() {
-                    check(begin_graph())?;
-                    self.layers_forward(&self.decode, 1, Output::Hidden)?;
-                    let mut graph = null_mut();
-                    check(end_graph(&mut graph))?;
-                    self.cache.speech_graph = Some(Graph(graph));
-                }
-                check(replay(self.cache.speech_graph.as_ref().unwrap().0))?;
                 return Ok(None);
             }
-            self.layers_forward(&self.decode, 1, Output::Token(mask))?;
         }
         Ok(Some(self.token()?))
     }
