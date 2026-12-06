@@ -1,10 +1,9 @@
 mod signal;
 use crate::{
-    gpu::{AudioRows, Codec, Depth, Engine, SpeechSampler},
+    gpu::{AudioRows, Codec, Depth, Encoder, Engine, SpeechSampler},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use ort::session::Session;
 use serde_json::Value;
 use std::path::Path;
 
@@ -17,7 +16,7 @@ const MIXED: u32 = 125015;
 const TEXT_END: u32 = 125014;
 const EOS: u32 = 124900;
 pub struct Audio {
-    encoder: Session,
+    encoder: Encoder,
     depth: Depth,
     codec: Codec,
 }
@@ -39,44 +38,11 @@ pub fn encode(pcm: &[i16], wav: bool) -> Result<String> {
 }
 impl Audio {
     pub fn load(root: &Path) -> Result<Self> {
-        ort::init_from(std::env::current_exe()?.with_file_name("libonnxruntime.so"))?.commit();
-        let builder = Session::builder()?;
-        #[cfg(target_arch = "x86_64")]
-        let mut builder = builder
-            .with_execution_providers([ort::ep::CUDA::default()
-                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-                .build()
-                .error_on_failure()])
-            .map_err(|e| e.to_string())?
-            .with_intra_threads(1)
-            .map_err(|e| e.to_string())?;
-        #[cfg(target_arch = "aarch64")]
-        let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
         Ok(Self {
-            encoder: builder.commit_from_file(root.join("onnx/audio_encoder.onnx"))?,
+            encoder: Encoder::load(root)?,
             depth: Depth::load(root)?,
             codec: Codec::load(root)?,
         })
-    }
-    fn features(&mut self, samples: &[f32]) -> Result<Vec<AudioRows>> {
-        let frames = 1 + samples.len().saturating_sub(400).div_ceil(160);
-        if frames <= 4096 {
-            return Ok(vec![crate::gpu::encode_audio(
-                &mut self.encoder,
-                samples,
-                frames,
-            )?]);
-        }
-        let mut out = vec![];
-        for start in (0..frames).step_by(2048) {
-            let left = start.saturating_sub(2048);
-            let end = (start + 2048).min(frames);
-            let clip = &samples[left * 160..((end - 1) * 160 + 400).min(samples.len())];
-            let mut rows = crate::gpu::encode_audio(&mut self.encoder, clip, end - left)?;
-            rows.skip((start - left) / 8);
-            out.push(rows);
-        }
-        Ok(out)
     }
     pub fn input(&mut self, messages: &[Value], ids: &mut Vec<u32>, speech: bool) -> Result<Input> {
         let mut clips = vec![];
@@ -97,7 +63,7 @@ impl Audio {
             if samples.is_empty() || samples.len() > LIMIT * 1280 {
                 return Err("invalid audio length".into());
             }
-            clips.push(self.features(&samples)?);
+            clips.push(self.encoder.encode(&samples)?);
         }
         let mut clips = clips.into_iter();
         let mut rows = vec![];
@@ -244,6 +210,7 @@ impl Audio {
         let mut eof = false;
         let mut blocks = 0;
         const STEP: usize = 12 * 1280;
+        let mut encoder = self.encoder.stream(12)?;
         loop {
             let need = (consumed + STEP + 240) * 2;
             if !eof && buf.len() < need {
@@ -259,13 +226,8 @@ impl Audio {
             }
             let end = if last { buf.len() } else { need };
             let samples = signal::read(&buf[..end], true)?;
-            let mut rows = self.features(&samples)?;
-            let mut skip = consumed / 1280;
-            for r in &mut rows {
-                let n = skip.min(r.len());
-                r.skip(n);
-                skip -= n;
-            }
+            let rows = self.encoder.chunk(&mut encoder, &samples)?;
+            let rows = rows.as_slice();
             if !voice && blocks == 31 {
                 gpu.start_audio(LIMIT, None)?;
                 pending = tok.encode(prefix)?;
@@ -293,7 +255,7 @@ impl Audio {
             let mut next = if pending.is_empty() {
                 EOS
             } else {
-                gpu.audio_step(&pending, &rows, mask)?
+                gpu.audio_step(&pending, rows, mask)?
             };
             pending.clear();
             if voice && last {
@@ -321,9 +283,7 @@ impl Audio {
             }
             consumed += STEP;
             blocks += 1;
-            // The exported encoder has no cache input. Retain the receptive
-            // field of its local attention and convolutions, aligned to stride 8.
-            let discard = consumed.saturating_sub(256 * 1280);
+            let discard = consumed - 1280;
             buf.drain(..discard * 2);
             consumed -= discard;
         }

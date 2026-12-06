@@ -1142,15 +1142,128 @@ extern "C" int synth_gpu(const B *hidden,const B *w,const B *bias,B *features,in
   return cudaStreamSynchronize(stream);
 }
 
-__global__ void pack_audio_rows(const float *src, B *dst) {
-  int i = blockIdx.x * 256 + threadIdx.x;
-  dst[i] = B(src[i]);
+// The downsampler keeps channels contiguous for the two pointwise GEMMs.
+template<bool first>
+__global__ void enc_stride(const void *src, const B *w, const B *bias, B *dst,
+                           int frames, int bins) {
+  int t = blockIdx.x, f = blockIdx.y, c = threadIdx.x;
+  float v = bias[c];
+  for (int i = 0; i < 3; ++i) {
+    int b = 2*f+i-1;
+    if (b < 0 || b >= bins) continue;
+    for (int j = 0; j < 3; ++j) {
+      int s = 2*t+j-1;
+      if (s < 0 || s >= frames) continue;
+      B x = first ? B(static_cast<const float *>(src)[b*frames+s])
+                  : static_cast<const B *>(src)[(s*bins+b)*256+c];
+      v += float(x)*float(w[c*9+i*3+j]);
+    }
+  }
+  if (first) { v = float(B(v)); v /= 1.f+expf(-v); }
+  dst[(t*(bins/2)+f)*256+c] = B(v);
 }
-extern "C" int pack_audio(const float *src, B *dst, int rows) {
-  pack_audio_rows<<<rows * 8, 256, 0, stream>>>(src, dst);
-  return cudaStreamSynchronize(stream);
+extern "C" void enc_stride2(const void *src, const B *w, const B *bias, B *dst,
+                            int frames, int bins) {
+  dim3 grid((frames+1)/2,bins/2);
+  if (bins == 128) enc_stride<true><<<grid,256,0,stream>>>(src,w,bias,dst,frames,bins);
+  else enc_stride<false><<<grid,256,0,stream>>>(src,w,bias,dst,frames,bins);
 }
-extern "C" int download(const void *src, void *dst, size_t bytes) {
-  CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream));
-  return cudaStreamSynchronize(stream);
+__global__ void enc_point(const B *x, const B *bias, B *out, int bins) {
+  int row = blockIdx.x, c = threadIdx.x;
+  float v = float(x[row*256+c]+bias[c]);
+  // The last projection flattens channel before frequency.
+  int i = bins == 16 ? (row/16*256+c)*16+row%16 : row*256+c;
+  out[i] = B(v/(1.f+expf(-v)));
+}
+extern "C" void enc_pointwise(const B *x,const B *bias,B *out,int bins,int n) {
+  enc_point<<<n*bins,256,0,stream>>>(x,bias,out,bins);
+}
+__global__ void enc_bias_kernel(B *x,const B *bias,int width,bool gelu) {
+  int i = blockIdx.x*256+threadIdx.x;
+  float v = float(x[i]+bias[i%width]);
+  x[i] = B(gelu ? .5f*v*(1.f+erff(v*.7071067812f)) : v);
+}
+extern "C" void enc_bias(B *x,const B *bias,int width,int n,int gelu) {
+  enc_bias_kernel<<<n*width/256,256,0,stream>>>(x,bias,width,gelu);
+}
+__global__ void enc_rms(B *x,const B *add,const B *w,B *out) {
+  int t = threadIdx.x, i = blockIdx.x*768+t;
+  float ss = 0;
+  for (int j=0;j<768;j+=256) {
+    if (add) x[i+j] += add[i+j];
+    float v = x[i+j];
+    ss += v*v;
+  }
+  float inv = rsqrtf(sum(ss)/768+1e-5f);
+  for (int j=0;j<768;j+=256) out[i+j] = B(float(x[i+j])*inv)*w[t+j];
+}
+extern "C" void enc_norm(B *x,const B *add,const B *w,B *out,int n) {
+  enc_rms<<<n,256,0,stream>>>(x,add,w,out);
+}
+__global__ void enc_ln(B *x,const B *w,const B *bias) {
+  int t = threadIdx.x;
+  x += blockIdx.x*768;
+  float mean = sum(float(x[t])+float(x[t+256])+float(x[t+512]))/768;
+  float ss = 0;
+  for (int j=t;j<768;j+=256) {
+    float v = float(x[j])-mean;
+    ss += v*v;
+  }
+  float inv = rsqrtf(sum(ss)/768+1e-5f);
+  for (int j=t;j<768;j+=256) x[j] = B((float(x[j])-mean)*inv*float(w[j])+float(bias[j]));
+}
+extern "C" void enc_layer_norm(B *x,const B *w,const B *bias,int n) {
+  enc_ln<<<n,256,0,stream>>>(x,w,bias);
+}
+extern "C" void enc_silu(B *g,const B *u,int n) {
+  silu_kernel<<<7*n,256,0,stream>>>(g,u);
+}
+__global__ void enc_filter(const B *p,const B *w,B *out) {
+  int t = blockIdx.x, j = threadIdx.x+blockIdx.y*256;
+  float v = 0;
+  for (int k=0;k<3;k++) {
+    const B *r = p+(t+k)*2304+j;
+    v += float(r[0]*r[1536])*float(w[j*3+k]);
+  }
+  out[t*768+j] = B(v)*p[(t+2)*2304+768+j];
+}
+extern "C" void enc_conv(B *p,const B *w,B *out,int n) {
+  enc_filter<<<dim3(n,3),256,0,stream>>>(p,w,out);
+  keep_rows<<<9,256,0,stream>>>(p,2304,2,n);
+}
+__global__ void enc_rotate(B *x,const B *w,int heads,int pos) {
+  int j = threadIdx.x;
+  x += blockIdx.x*96;
+  float a = j<48 ? float(x[j]) : 0, b = j<48 ? float(x[j+48]) : 0;
+  float inv = rsqrtf(sum(a*a+b*b)/96+1e-5f);
+  if (j>=48) return;
+  B u = B(a*inv)*w[j], v = B(b*inv)*w[j+48];
+  float s,c;
+  sincosf((pos+blockIdx.x/heads)*powf(1e6f,-j/48.f),&s,&c);
+  x[j] = u*B(c)-v*B(s);
+  x[j+48] = v*B(c)+u*B(s);
+}
+// One warp handles one 96-wide query over the last 32 rows.
+__global__ void enc_attend(const B *q,const B *k,const B *v,B *out,int pos) {
+  int h=blockIdx.x,t=h/8,i=h*96+threadIdx.x,j=(h%8/2)*96+threadIdx.x;
+  int count=min(32,pos+t+1);
+  float hi=-INFINITY,den=0,a[3]={};
+  for (int d=0;d<count;d++) {
+    int p=(31+t-d)*384+j;
+    float dot=0;
+    for (int z=0;z<3;z++) dot+=float(q[i+32*z])*float(k[p+32*z]);
+    float score=warp_sum(dot)*.1020620726f, next=fmaxf(hi,score);
+    float old=expf(hi-next), prob=expf(score-next);
+    den=den*old+prob;
+    for (int z=0;z<3;z++) a[z]=a[z]*old+prob*float(v[p+32*z]);
+    hi=next;
+  }
+  for (int z=0;z<3;z++) out[i+32*z]=B(a[z]/den);
+}
+extern "C" void enc_attention(B *q,B *k,B *v,const B *qw,const B *kw,B *out,int pos,int n) {
+  enc_rotate<<<8*n,64,0,stream>>>(q,qw,8,pos);
+  enc_rotate<<<4*n,64,0,stream>>>(k+31*384,kw,4,pos);
+  enc_attend<<<8*n,32,0,stream>>>(q,k,v,out,pos);
+  keep_rows<<<2,256,0,stream>>>(k,384,31,n);
+  keep_rows<<<2,256,0,stream>>>(v,384,31,n);
 }

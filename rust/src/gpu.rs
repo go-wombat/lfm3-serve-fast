@@ -1,5 +1,7 @@
 mod adapter;
 mod codec;
+mod encoder;
+pub use encoder::Encoder;
 mod weights;
 pub use codec::Codec;
 use weights::Weights;
@@ -25,9 +27,6 @@ extern "C" {
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
-    fn pack_audio(src: *const f32, dst: P, rows: i32) -> i32;
-    #[cfg(target_arch = "aarch64")]
-    fn download(src: P, dst: P, bytes: usize) -> i32;
     fn mel_gpu(samples: P, count: i32, frames: i32, x: P, bins: P, out: P) -> i32;
     fn audio_mm(w: P, x: P, y: P, rows: i32, k: i32, n: i32) -> i32;
     fn sample_speech(
@@ -707,20 +706,6 @@ impl Engine {
     }
 }
 
-fn audio_memory() -> Result<ort::memory::MemoryInfo> {
-    use ort::memory::*;
-    #[cfg(target_arch = "x86_64")]
-    let device = AllocationDevice::CUDA;
-    #[cfg(target_arch = "aarch64")]
-    let device = AllocationDevice::CPU;
-    Ok(MemoryInfo::new(
-        device,
-        0,
-        AllocatorType::Device,
-        MemoryType::Default,
-    )?)
-}
-
 pub struct SpeechSampler {
     last: Buf,
     scratch: Buf,
@@ -786,7 +771,7 @@ impl Engine {
     pub fn audio_step(&self, ids: &[u32], rows: &[AudioRows], mask: i32) -> Result<u32> {
         let mut rows = rows
             .iter()
-            .flat_map(|r| (r.start..r.end).map(move |i| r.buf.0.wrapping_byte_add(i * 4096)));
+            .flat_map(|r| (0..r.len).map(move |i| r.buf.0.wrapping_byte_add(i * 4096)));
         for chunk in ids.chunks(CHUNK) {
             let extra = if chunk.len() > 32 {
                 Some(Workspace::new(chunk.len())?)
@@ -844,66 +829,10 @@ impl Engine {
 
 pub struct AudioRows {
     buf: Buf,
-    start: usize,
-    end: usize,
+    len: usize,
 }
 impl AudioRows {
     pub fn len(&self) -> usize {
-        self.end - self.start
+        self.len
     }
-    pub fn skip(&mut self, n: usize) {
-        self.start = (self.start + n).min(self.end);
-    }
-}
-pub fn encode_audio(
-    session: &mut ort::session::Session,
-    samples: &[f32],
-    frames: usize,
-) -> Result<AudioRows> {
-    use ort::value::{Shape, TensorRefMut};
-    let input = Buf::new(samples.len() * 4)?;
-    check(unsafe { upload(input.0, samples.as_ptr().cast(), samples.len() * 4) })?;
-    let time = Buf::new(frames * 400 * 4)?;
-    let bins = Buf::new(frames * 201 * 8)?;
-    let mel = Buf::new(frames * 128 * 4)?;
-    check(unsafe {
-        mel_gpu(
-            input.0,
-            samples.len() as i32,
-            frames as i32,
-            time.0,
-            bins.0,
-            mel.0,
-        )
-    })?;
-    let shape = Shape::new([1, 128, frames as i64]);
-    #[cfg(target_arch = "x86_64")]
-    let view = unsafe { TensorRefMut::<f32>::from_raw(audio_memory()?, mel.0, shape)? };
-    #[cfg(target_arch = "aarch64")]
-    let view = {
-        let mut host = vec![0f32; 128 * frames];
-        check(unsafe { download(mel.0, host.as_mut_ptr().cast(), host.len() * 4) })?;
-        ort::value::Tensor::from_array((shape, host))?
-    };
-    let mut binding = session.create_binding()?;
-    binding.bind_input(session.inputs()[0].name(), &view)?;
-    binding.bind_output_to_device(session.outputs()[0].name(), &audio_memory()?)?;
-    let out = session.run_binding(&binding)?;
-    let values = out[0].downcast_ref::<ort::value::TensorValueType<f32>>()?;
-    let end = values.shape().num_elements() / 2048;
-    let buf = Buf::new(end * 4096)?;
-    #[cfg(target_arch = "x86_64")]
-    check(unsafe { pack_audio(values.data_ptr().cast(), buf.0, end as i32) })?;
-    #[cfg(target_arch = "aarch64")]
-    {
-        let rows: Vec<_> = values
-            .try_extract_tensor()?
-            .1
-            .iter()
-            .copied()
-            .map(half::bf16::from_f32)
-            .collect();
-        check(unsafe { upload(buf.0, rows.as_ptr().cast(), rows.len() * 2) })?;
-    }
-    Ok(AudioRows { buf, start: 0, end })
 }

@@ -14,7 +14,5 @@ tokio = { version = "1", features = ["net", "rt", "sync"] }
 minijinja = { version = "2", features = ["json", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 base64 = "0.22"
-half = "2"
 hound = "3.5"
 rand = "0.8"
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-23"] }
