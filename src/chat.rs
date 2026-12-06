@@ -186,7 +186,10 @@ impl Session<'_> {
             tools.retain(|t| t["function"]["name"] == choice["function"]["name"])
         }
         let forced = choice == "required" || choice.is_object();
-        let think = !forced && d["chat_template_kwargs"]["enable_thinking"] == true;
+        let think = !forced
+            && d["chat_template_kwargs"]["enable_thinking"]
+                .as_bool()
+                .unwrap_or(self.audio.is_none());
         let mut prefix = String::new();
         if forced {
             if tools.is_empty() {
@@ -342,7 +345,7 @@ impl Output {
                 send(json!({"tool_calls":[call]}))?;
                 continue;
             }
-            let tags = if self.think { &TAGS[1..2] } else { &TAGS[..] };
+            let tags = if self.think { &TAGS[1..3] } else { &TAGS[..] };
             if let Some(tag) = tags.iter().find(|t| self.pending.starts_with(**t)) {
                 self.think = *tag == "<think>";
                 self.pending.drain(..tag.len());
