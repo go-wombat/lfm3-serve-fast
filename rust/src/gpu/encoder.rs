@@ -6,7 +6,6 @@ extern "C" {
     fn enc_bias(x: P, bias: P, width: i32, n: i32, gelu: i32);
     fn enc_norm(x: P, add: P, w: P, out: P, n: i32);
     fn enc_layer_norm(x: P, w: P, bias: P, n: i32);
-    fn enc_silu(g: P, u: P, n: i32);
     fn enc_conv(p: P, w: P, out: P, n: i32);
     fn enc_attention(q: P, k: P, v: P, qw: P, kw: P, out: P, pos: i32, n: i32);
 }
@@ -228,7 +227,7 @@ impl Encoder {
                 enc_norm(x.0, y.0, l.ffn.0, z.0, n);
                 mm(&l.w1, z.0, a.0, 1792, 768)?;
                 mm(&l.w3, z.0, b.0, 1792, 768)?;
-                enc_silu(a.0, b.0, n);
+                silu(a.0, b.0, n * 1792);
                 mm(&l.w2, a.0, y.0, 768, 1792)?;
                 add = y.0;
             }

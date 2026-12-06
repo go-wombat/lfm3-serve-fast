@@ -8,7 +8,6 @@ extern "C" {
     fn depth_input(p: P, bias: P, mask: P, books: P, ids: P, x: P);
     fn depth_norm(x: P, add: P, w: P, y: P, stride: i32);
     fn depth_attention(q: P, k: P, v: P, gate: P, qw: P, kw: P, y: P);
-    fn depth_silu(g: P, u: P);
     fn depth_logits(x: P, books: P, ids: P, out: P);
 }
 
@@ -145,7 +144,7 @@ impl Depth {
             depth_norm(self.x.0, self.res.0, l.ffn_norm.0, self.y.0, 0);
             mm(&l.w1, &self.y, &self.g, 2816, 1024)?;
             mm(&l.w3, &self.y, &self.u, 2816, 1024)?;
-            depth_silu(self.g.0, self.u.0);
+            silu(self.g.0, self.u.0, 12 * 2816);
             mm(&l.w2, &self.g, &self.res, 1024, 2816)?;
             add = self.res.0;
         }
@@ -173,15 +172,7 @@ impl Depth {
             )
         })?;
         if self.graph.is_none() {
-            let mut g = null_mut();
-            unsafe {
-                check(begin_graph())?;
-                let result = self.forward();
-                check(end_graph(&mut g))?;
-                let graph = Graph(g);
-                result?;
-                self.graph = Some(graph);
-            }
+            self.graph = Some(unsafe { Graph::capture(|| self.forward())? });
         }
         let mut order: [i32; 12] = std::array::from_fn(|i| i as i32);
         order.shuffle(&mut rand::rng());
@@ -204,10 +195,11 @@ impl Depth {
         }
         let mut ids = [0; 12];
         check(unsafe { read_speech(self.ids.0, ids.as_mut_ptr()) })?;
-        Ok(if ids.contains(&2016) {
-            [2016; 12]
+        let ids = ids.map(i64::from);
+        Ok(if ids.contains(&audio::SPEECH_END) {
+            [audio::SPEECH_END; 12]
         } else {
-            ids.map(i64::from)
+            ids
         })
     }
 }

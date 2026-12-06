@@ -6,7 +6,7 @@ mod weights;
 pub use codec::Codec;
 use weights::Weights;
 mod depth;
-use super::{gguf::FileMap, Result};
+use super::{audio, gguf::FileMap, Result};
 pub use depth::Depth;
 use std::{
     ffi::{c_char, c_void, CStr},
@@ -72,7 +72,19 @@ extern "C" {
         p: f32,
         draw: f32,
     );
-    fn head(w: P, codes: P, scale: P, x: P, s: P, tmp: P, id: P, pos: P, n: i32, mask: i32);
+    fn head(
+        w: P,
+        codes: P,
+        scale: P,
+        x: P,
+        s: P,
+        tmp: P,
+        id: P,
+        pos: P,
+        n: i32,
+        tokens: *const [u32; 8],
+        masked: i32,
+    );
     fn advance(pos: P, n: i32);
 }
 fn check(e: i32) -> Result<()> {
@@ -141,6 +153,17 @@ impl Drop for Buf {
     }
 }
 struct Graph(P);
+impl Graph {
+    unsafe fn capture(run: impl FnOnce() -> Result<()>) -> Result<Self> {
+        check(begin_graph())?;
+        let result = run();
+        let mut graph = null_mut();
+        check(end_graph(&mut graph))?;
+        let graph = Self(graph);
+        result?;
+        Ok(graph)
+    }
+}
 impl Drop for Graph {
     fn drop(&mut self) {
         unsafe { drop_graph(self.0) }
@@ -255,7 +278,7 @@ struct Checkpoint {
 enum Output {
     CacheOnly,
     Hidden,
-    Token(i32),
+    Token,
 }
 
 #[derive(Clone, Copy)]
@@ -395,7 +418,6 @@ impl Engine {
         if self.cache.lazy != lazy
             || self.cache.capacity < capacity
             || self.cache.capacity > 2 * capacity
-            || self.cache.graph.is_none()
         {
             self.cache = Cache::default();
             let states = self
@@ -414,13 +436,6 @@ impl Engine {
             self.cache.states = states;
             self.cache.capacity = capacity;
             self.cache.lazy = lazy;
-            unsafe {
-                check(begin_graph())?;
-                self.forward(&self.decode, 1, true)?;
-                let mut g = null_mut();
-                check(end_graph(&mut g))?;
-                self.cache.graph = Some(Graph(g));
-            }
         }
         self.pos.zero()
     }
@@ -464,7 +479,7 @@ impl Engine {
             work,
             n,
             if final_chunk {
-                Output::Token(0)
+                Output::Token
             } else {
                 Output::CacheOnly
             },
@@ -555,7 +570,7 @@ impl Engine {
             residual_norm(y, l.after.0, x, l.ff.0, n);
             proj(&l.gate, y, a, 2048, 7680)?;
             proj(&l.up, y, b, 2048, 7680)?;
-            silu(a, b, n);
+            silu(a, b, n * 7680);
             proj(&l.down, a, y, 7680, 2048)?;
             if let Some(((_, ff), tmp)) = extra {
                 ff.add(a, null_mut(), y, tmp, n);
@@ -570,8 +585,8 @@ impl Engine {
         if !matches!(output_kind, Output::CacheOnly) {
             rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);
         }
-        if let Output::Token(mask) = output_kind {
-            self.score(work, n, mask);
+        if let Output::Token = output_kind {
+            self.score(work, n, 0);
         } else {
             advance(self.pos.0, n)
         }
@@ -588,6 +603,7 @@ impl Engine {
             self.ids.0,
             self.pos.0,
             n,
+            &audio::MASKED_IDS,
             mask,
         );
         if let Some(s) = self.cache.sampling {
@@ -689,10 +705,16 @@ impl Engine {
                         state.resize_kv(row + 1)?;
                     }
                 }
-                check(unsafe { replay(self.cache.graph.as_ref().unwrap().0) })?
+                unsafe {
+                    if self.cache.graph.is_none() {
+                        self.cache.graph =
+                            Some(Graph::capture(|| self.forward(&self.decode, 1, true))?);
+                    }
+                    check(replay(self.cache.graph.as_ref().unwrap().0))?;
+                }
             }
             let id = self.token()?;
-            if id == 124900 || !emit(id)? {
+            if id == audio::EOS || !emit(id)? {
                 break;
             }
         }
@@ -748,17 +770,15 @@ impl Engine {
     // backbone once. Masks and random sampling change between steps.
     unsafe fn audio_decode(&mut self) -> Result<()> {
         if self.cache.audio_graph.is_none() {
-            check(begin_graph())?;
-            self.layers_forward(&self.decode, 1, Output::Hidden)?;
-            let mut graph = null_mut();
-            check(end_graph(&mut graph))?;
-            self.cache.audio_graph = Some(Graph(graph));
+            self.cache.audio_graph = Some(Graph::capture(|| {
+                self.layers_forward(&self.decode, 1, Output::Hidden)
+            })?);
         }
         check(replay(self.cache.audio_graph.as_ref().unwrap().0))
     }
-    pub fn audio_token(&self, mask: i32) -> Result<u32> {
+    pub fn audio_token(&self, mask: audio::Mask) -> Result<u32> {
         // The backbone already advanced the position. Only text needs the vocabulary.
-        unsafe { self.score(&self.decode, 0, mask) };
+        unsafe { self.score(&self.decode, 0, mask as i32) };
         self.token()
     }
     pub fn audio_step(&mut self, ids: &[u32], rows: &[AudioRows]) -> Result<()> {
@@ -781,7 +801,7 @@ impl Engine {
                     remember(self.ids.0, chunk.len() as i32, seen.0);
                 }
                 for (i, &id) in chunk.iter().enumerate() {
-                    if id == 125031 {
+                    if id == audio::INPUT {
                         let row = rows.next().ok_or("missing audio embeddings")?;
                         check(copy_state(w.x.0.byte_add(i * 4096), row, 4096))?;
                     }

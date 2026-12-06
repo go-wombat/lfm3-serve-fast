@@ -52,6 +52,9 @@ fn sampling(d: &Value) -> Result<Option<Sampling>> {
     }))
 }
 struct Prompt {
+    stream: bool,
+    include_usage: bool,
+    wav: bool,
     sampling: Option<Sampling>,
     stop: Vec<String>,
     audio: Option<audio::Input>,
@@ -133,7 +136,7 @@ fn model(audio: bool) -> (&'static str, usize) {
     }
 }
 impl Session<'_> {
-    fn prompt(&mut self, d: &Value) -> Result<Prompt> {
+    fn prompt(&mut self, mut d: Value) -> Result<Prompt> {
         let (model, context_size) = model(self.audio.is_some());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
@@ -143,11 +146,12 @@ impl Session<'_> {
         {
             return Err(format!("invalid model or temperature for {model}").into());
         }
-        let mut messages = d["messages"]
-            .as_array()
+        let mut messages = d
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
             .filter(|v| !v.is_empty())
-            .ok_or("missing messages")?
-            .clone();
+            .map(std::mem::take)
+            .ok_or("missing messages")?;
         for m in &mut messages {
             if self.audio.is_some() {
                 if !m["audio"]["id"].is_null() && m["content"].is_null() {
@@ -169,7 +173,11 @@ impl Session<'_> {
                 }
             }
         }
-        let mut tools = d["tools"].as_array().cloned().unwrap_or_default();
+        let mut tools = d
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let choice = &d["tool_choice"];
         if choice == "none" {
             tools.clear()
@@ -194,10 +202,13 @@ impl Session<'_> {
                 ))
             }
         }
-        let modalities = d["modalities"].as_array();
-        let speech = modalities.is_some_and(|m| m.iter().any(|v| v == "audio"));
+        let stream = d["stream"] == true;
+        let speech = http::wants(&d, "audio");
+        let format = d["audio"]["format"]
+            .as_str()
+            .unwrap_or(if stream { "pcm16" } else { "wav" });
         let tts = speech
-            && (!modalities.unwrap().iter().any(|v| v == "text")
+            && (!http::wants(&d, "text")
                 || (messages[0]["role"] == "system"
                     && messages[0]["content"]
                         .as_str()
@@ -224,9 +235,6 @@ impl Session<'_> {
                     "<|mixed_start|>"
                 };
             }
-            let format = d["audio"]["format"]
-                .as_str()
-                .unwrap_or(if d["stream"] == true { "pcm16" } else { "wav" });
             if !matches!(format, "pcm16" | "wav") {
                 return Err("audio.format must be wav or pcm16".into());
             }
@@ -240,17 +248,14 @@ impl Session<'_> {
             .as_mut()
             .map(|a| a.input(&messages, &mut ids, speech))
             .transpose()?;
-        let limit = match d
-            .get("max_completion_tokens")
-            .or_else(|| d.get("max_tokens"))
-        {
+        let limit = match http::token_limit(&d) {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
             None => 1024.min(context_size.saturating_sub(ids.len())),
         };
         if ids.is_empty() || limit == 0 || limit > context_size.saturating_sub(ids.len()) {
             return Err("invalid length or context exceeded".into());
         }
-        let sampling = if audio.is_some() { sampling(d)? } else { None };
+        let sampling = if audio.is_some() { sampling(&d)? } else { None };
         let stop = match &d["stop"] {
             Value::Null => vec![],
             Value::String(s) => vec![s.clone()],
@@ -260,6 +265,9 @@ impl Session<'_> {
             return Err("empty stop sequence".into());
         }
         Ok(Prompt {
+            stream,
+            include_usage: d["stream_options"]["include_usage"] == true,
+            wav: format == "wav",
             sampling,
             stop,
             audio,
@@ -417,28 +425,28 @@ impl Chat {
 }
 impl Session<'_> {
     fn handle(&mut self, d: Value, tx: Reply) -> Result<()> {
-        let p = match self.prompt(&d) {
+        let p = match self.prompt(d) {
             Ok(p) => p,
             Err(e) => {
                 reply(tx, 400, json!({"error":{"message":e.to_string()}}));
                 return Ok(());
             }
         };
-        if d["stream"] == true {
+        if p.stream {
             let stream = Stream::start(tx)?;
-            if let Err(e) = self.generate(p, &d, Some(&stream)) {
+            if let Err(e) = self.generate(p, Some(&stream)) {
                 stream.event(&json!({"error":{"message":e.to_string()}}).to_string())?;
             }
             stream.event("[DONE]")
         } else {
-            match self.generate(p, &d, None) {
+            match self.generate(p, None) {
                 Ok(value) => reply(tx, 200, value),
                 Err(e) => reply(tx, 500, json!({"error":{"message":e.to_string()}})),
             }
             Ok(())
         }
     }
-    fn generate(&mut self, p: Prompt, d: &Value, stream: Option<&Stream>) -> Result<Value> {
+    fn generate(&mut self, p: Prompt, stream: Option<&Stream>) -> Result<Value> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
@@ -462,10 +470,6 @@ impl Session<'_> {
         let mut decoder = DecodeStream::new(Vec::new(), false);
         let mut count = 0;
         let mut audio_tokens = 0;
-        let wav = d["audio"]["format"]
-            .as_str()
-            .unwrap_or(if stream.is_some() { "pcm16" } else { "wav" })
-            == "wav";
         send(json!({"role":"assistant"}))?;
         let mut pcm = vec![];
         let mut held = String::new();
@@ -500,7 +504,7 @@ impl Session<'_> {
                 }
                 Event::Pcm(samples) => {
                     if stream.is_some() {
-                        send(json!({"audio":{"data":audio::encode(samples,wav)?}}))?
+                        send(json!({"audio":{"data":audio::encode(samples,p.wav)?}}))?
                     } else {
                         pcm.extend_from_slice(samples)
                     }
@@ -533,7 +537,7 @@ impl Session<'_> {
         }
         if let Some(w) = stream {
             w.event(&chunk(json!([{"index":0,"delta":{},"finish_reason":finish}])).to_string())?;
-            if d["stream_options"]["include_usage"] == true {
+            if p.include_usage {
                 let mut v = chunk(json!([]));
                 v["usage"] = usage;
                 w.event(&v.to_string())?
@@ -544,7 +548,7 @@ impl Session<'_> {
             if !pcm.is_empty() {
                 message["content"] = Value::Null;
                 message["audio"] =
-                    json!({"data":audio::encode(&pcm,wav)?,"transcript":out.content});
+                    json!({"data":audio::encode(&pcm,p.wav)?,"transcript":out.content});
             }
             if !out.reason.is_empty() {
                 message["reasoning_content"] = json!(out.reason)

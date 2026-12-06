@@ -344,15 +344,14 @@ extern "C" void sample_text(const float *scores, const int *ids, int *out,
                             const int *seen, float penalty, float temp, int k, float p, float draw) {
   sample_text_kernel<<<1,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,penalty,temp,k,p,draw);
 }
-__global__ void mask_audio(float *s, int mode) {
-  s[125031] = s[125032] = -INFINITY;
-  if (mode >= 2) s[125012] = s[125015] = -INFINITY;
-  if (mode == 3) s[124900] = s[125016] = s[124895] = -INFINITY;
+struct AudioTokens { unsigned ids[8]; };
+__global__ void mask_audio(float *s, AudioTokens tokens, int count) {
+  if (threadIdx.x < count) s[tokens.ids[threadIdx.x]] = -INFINITY;
 }
 extern "C" void head(const U *w, const U *codes, const float *scale, const B *x,
-                     float *s, int *tmp, int *id, int *pos, int n, int mask) {
+                     float *s, int *tmp, int *id, int *pos, int n, const AudioTokens *tokens, int masked) {
   rank_rows<<<8000, 128, 0, stream>>>(codes, scale, x, s);
-  if (mask) mask_audio<<<1, 1, 0, stream>>>(s, mask);
+  if (masked) mask_audio<<<1, 8, 0, stream>>>(s, *tokens, masked);
   int *a = tmp, *b = tmp + shortlist_offset;
   select_rows<<<125, 128, 0, stream>>>(s, nullptr, a, 128000);
   select_rows<<<16, 128, 0, stream>>>(s, a, b, 16000);
@@ -642,8 +641,9 @@ __global__ void silu_kernel(B *g, const B *u) {
   float v = g[i];
   g[i] = B(v / (1 + expf(-v))) * u[i];
 }
-extern "C" void silu(B *g, const B *u, int n) {
-  silu_kernel<<<30 * n, 256, 0, stream>>>(g, u);
+extern "C" void silu(B *g, const B *u, int elements) {
+  // All feed-forward widths are multiples of 256.
+  silu_kernel<<<elements / 256, 256, 0, stream>>>(g, u);
 }
 // Only the first tile reads the previous chunk. It also owns the state
 // update, so later tiles can run independently using six rows of overlap.
@@ -967,9 +967,6 @@ extern "C" void depth_attention(B *q, B *k, const B *v, const B *gate,
   depth_rope<<<96, 32, 0, stream>>>(k, kw, 8);
   depth_attend<<<384, 32, 0, stream>>>(q, k, v, gate, y);
 }
-extern "C" void depth_silu(B *g, const B *u) {
-  silu_kernel<<<132, 256, 0, stream>>>(g, u);
-}
 __global__ void depth_scores(const B *x, const B *books, const int *ids, float *out) {
   int b = ids[12 + blockIdx.y], row = b * 2017 + blockIdx.x;
   float acc = 0;
@@ -1035,9 +1032,6 @@ __global__ void codec_rms(const B *x,const B *w,B *y,bool add) {
 }
 extern "C" void codec_norm(const B *x,const B *w,B *y,int add,int n) {
   codec_rms<<<n,256,0,stream>>>(x,w,y,add);
-}
-extern "C" void codec_silu(B *g,const B *u,int n) {
-  silu_kernel<<<9*n,256,0,stream>>>(g,u);
 }
 // Keep the last rows in front of the next chunk. Copy forwards for overlapping ranges.
 __global__ void keep_rows(B *x,int width,int history,int n) {
@@ -1224,9 +1218,6 @@ __global__ void enc_ln(B *x,const B *w,const B *bias) {
 }
 extern "C" void enc_layer_norm(B *x,const B *w,const B *bias,int n) {
   enc_ln<<<n,256,0,stream>>>(x,w,bias);
-}
-extern "C" void enc_silu(B *g,const B *u,int n) {
-  silu_kernel<<<7*n,256,0,stream>>>(g,u);
 }
 __global__ void enc_filter(const B *p,const B *w,B *out) {
   int t = blockIdx.x, j = threadIdx.x+blockIdx.y*256;

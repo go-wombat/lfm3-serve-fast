@@ -23,6 +23,16 @@ pub enum Input {
 }
 type Job = (Input, Reply);
 
+pub fn wants(d: &Value, modality: &str) -> bool {
+    d["modalities"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|v| v == modality))
+}
+pub fn token_limit(d: &Value) -> Option<&Value> {
+    d.get("max_completion_tokens")
+        .or_else(|| d.get("max_tokens"))
+}
+
 pub struct Jobs {
     queue: mpsc::Receiver<Job>,
     held: Option<Job>,
@@ -38,11 +48,8 @@ impl Jobs {
         match job {
             (Input::Chat(d), tx)
                 if d["stream"] != true
-                    && !d["modalities"]
-                        .as_array()
-                        .is_some_and(|m| m.iter().any(|x| x == "audio"))
-                    && d.get("max_completion_tokens")
-                        .or_else(|| d.get("max_tokens"))
+                    && !wants(&d, "audio")
+                    && token_limit(&d)
                         .and_then(Value::as_u64)
                         .is_some_and(|n| n <= 256)
                     && !tx.is_closed() =>

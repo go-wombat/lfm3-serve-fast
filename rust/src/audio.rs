@@ -9,12 +9,34 @@ use std::path::Path;
 
 pub const MODEL: &str = "lfm3-audio-2b";
 pub const LIMIT: usize = 32768;
-const INPUT: u32 = 125031;
+pub const INPUT: u32 = 125031;
 const OUTPUT: u32 = 125032;
 const SPEECH: u32 = 125012;
 const MIXED: u32 = 125015;
 const TEXT_END: u32 = 125014;
-const EOS: u32 = 124900;
+pub const EOS: u32 = 124900;
+const END_OF_TEXT: u32 = 124895;
+const IM_START: u32 = 124899;
+const MIXED_END: u32 = 125016;
+pub const SPEECH_END: i64 = 2016;
+
+// Each mode suppresses a longer prefix of this list in the vocabulary kernel.
+pub const MASKED_IDS: [u32; 8] = [
+    INPUT,
+    OUTPUT,
+    SPEECH,
+    MIXED,
+    EOS,
+    MIXED_END,
+    END_OF_TEXT,
+    IM_START,
+];
+#[derive(Clone, Copy)]
+pub enum Mask {
+    Speech = 2,
+    Text = 4,
+    LiveAsr = 8,
+}
 pub struct Audio {
     encoder: Encoder,
     depth: Depth,
@@ -96,7 +118,11 @@ impl Audio {
         emit: impl FnMut(Event) -> Result<bool>,
     ) -> Result<(usize, usize)> {
         gpu.start_audio(ids.len() + limit, sampling)?;
-        let mask = if input.speech { 1 } else { 2 };
+        let mask = if input.speech {
+            Mask::Speech
+        } else {
+            Mask::Text
+        };
         gpu.audio_step(ids, &input.rows)?;
         self.finish(gpu, *ids.last().unwrap(), mask, limit, emit)
     }
@@ -104,7 +130,7 @@ impl Audio {
         &mut self,
         gpu: &mut Engine,
         marker: u32,
-        mask: i32,
+        mask: Mask,
         limit: usize,
         mut emit: impl FnMut(Event) -> Result<bool>,
     ) -> Result<(usize, usize)> {
@@ -114,14 +140,18 @@ impl Audio {
         let mut pending = Vec::with_capacity(8);
         let mut frames = 0;
         let mut codec = None;
-        let mut sampler = SpeechSampler::new()?;
+        let mut sampler = None;
 
         let mut count = 0;
         while count < limit {
             let alternate = mixed;
             if speaking {
-                let codes = self.depth.frame(gpu, &mut sampler, frames)?;
-                if codes[0] == 2016 {
+                let sampler = match &mut sampler {
+                    Some(s) => s,
+                    slot @ None => slot.insert(SpeechSampler::new()?),
+                };
+                let codes = self.depth.frame(gpu, sampler, frames)?;
+                if codes[0] == SPEECH_END {
                     mixed = false;
                     speaking = false;
                 } else {
@@ -244,13 +274,13 @@ impl Audio {
             if !pending.is_empty() {
                 gpu.audio_step(&pending, rows)?;
                 if !voice {
-                    let mask = if last { 2 } else { 3 };
+                    let mask = if last { Mask::Text } else { Mask::LiveAsr };
                     for _ in 0..128 {
                         let next = gpu.audio_token(mask)?;
-                        if matches!(next, TEXT_END | EOS | 124895 | 124899) {
+                        if matches!(next, TEXT_END | EOS | END_OF_TEXT | IM_START) {
                             break;
                         }
-                        if next != 125016 {
+                        if next != MIXED_END {
                             emit(Event::Text(next))?;
                         }
                         used += 1;
@@ -263,7 +293,7 @@ impl Audio {
             }
             if last {
                 if voice {
-                    self.finish(gpu, MIXED, 1, (LIMIT - used).min(1024), emit)?;
+                    self.finish(gpu, MIXED, Mask::Speech, (LIMIT - used).min(1024), emit)?;
                 }
                 return Ok(());
             }

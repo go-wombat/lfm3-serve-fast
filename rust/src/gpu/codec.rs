@@ -5,7 +5,6 @@ const ROWS: usize = 8 * 6;
 extern "C" {
     fn codec_input(ids: P, a: P, b: P, x: P, w: P, bias: P, p: P, pb: P, n: i32);
     fn codec_norm(x: P, w: P, y: P, add: i32, n: i32);
-    fn codec_silu(g: P, u: P, n: i32);
     fn codec_conv(p: P, w: P, out: P, n: i32);
     fn codec_attention(q: P, k: P, v: P, gate: P, qw: P, kw: P, out: P, pos: i32, n: i32);
     fn synth_gpu(
@@ -196,7 +195,7 @@ impl Codec {
             codec_norm(x, l.ffn.0, y, 0, n);
             mm(&l.w1, y, g, 2304, 512)?;
             mm(&l.w3, y, u, 2304, 512)?;
-            codec_silu(g, u, n);
+            silu(g, u, n * 2304);
             mm(&l.w2, g, y, 512, 2304)?;
             codec_norm(y, l.post_ffn.0, x, 1, n);
         }
