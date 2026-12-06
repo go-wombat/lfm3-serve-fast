@@ -1,10 +1,9 @@
 mod signal;
 use crate::{
-    gpu::{audio_memory, Engine, SpeechSampler, SpeechTable},
+    gpu::{audio_memory, AudioRows, Engine, SpeechSampler, SpeechTable},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use half::bf16;
 use ort::{session::Session, value::Tensor};
 use rand::seq::SliceRandom;
 use serde_json::Value;
@@ -26,7 +25,7 @@ pub struct Audio {
     table: SpeechTable,
 }
 pub struct Input {
-    pub rows: Vec<bf16>,
+    pub rows: Vec<AudioRows>,
     pub speech: bool,
 }
 pub enum Event<'a> {
@@ -66,18 +65,23 @@ impl Audio {
             table: SpeechTable::load(&std::fs::read(root.join("codebook.bf16"))?)?,
         })
     }
-    fn features(&mut self, samples: &[f32]) -> Result<Vec<bf16>> {
+    fn features(&mut self, samples: &[f32]) -> Result<Vec<AudioRows>> {
         let frames = 1 + samples.len().saturating_sub(400).div_ceil(160);
         if frames <= 4096 {
-            return crate::gpu::encode_audio(&mut self.encoder, samples, frames);
+            return Ok(vec![crate::gpu::encode_audio(
+                &mut self.encoder,
+                samples,
+                frames,
+            )?]);
         }
         let mut out = vec![];
         for start in (0..frames).step_by(2048) {
             let left = start.saturating_sub(2048);
             let end = (start + 2048).min(frames);
             let clip = &samples[left * 160..((end - 1) * 160 + 400).min(samples.len())];
-            let rows = crate::gpu::encode_audio(&mut self.encoder, clip, end - left)?;
-            out.extend_from_slice(&rows[(start - left) / 8 * 2048..]);
+            let mut rows = crate::gpu::encode_audio(&mut self.encoder, clip, end - left)?;
+            rows.skip((start - left) / 8);
+            out.push(rows);
         }
         Ok(out)
     }
@@ -109,7 +113,10 @@ impl Audio {
         for id in std::mem::take(ids) {
             if id == INPUT {
                 let clip = clips.next().ok_or("missing input_audio")?;
-                ids.extend(std::iter::repeat_n(INPUT, clip.len() / 2048));
+                ids.extend(std::iter::repeat_n(
+                    INPUT,
+                    clip.iter().map(AudioRows::len).sum(),
+                ));
                 rows.extend(clip);
             } else if id == OUTPUT {
                 return Err("use input_audio for recordings".into());
@@ -297,15 +304,23 @@ impl Audio {
             }
             let end = if last { buf.len() } else { need };
             let samples = signal::read(&buf[..end], true)?;
-            let features = self.features(&samples)?;
-            let rows = &features[consumed / 1280 * 2048..];
+            let mut rows = self.features(&samples)?;
+            let mut skip = consumed / 1280;
+            for r in &mut rows {
+                let n = skip.min(r.len());
+                r.skip(n);
+                skip -= n;
+            }
             if !voice && blocks == 31 {
                 gpu.start_audio(LIMIT)?;
                 pending = tok.encode(prefix)?;
                 used = 0;
                 blocks = 0;
             }
-            pending.extend(std::iter::repeat_n(INPUT, rows.len() / 2048));
+            pending.extend(std::iter::repeat_n(
+                INPUT,
+                rows.iter().map(AudioRows::len).sum(),
+            ));
             if voice && last {
                 pending.extend(tok.encode("<|im_end|>\n<|im_start|>assistant\n<|mixed_start|>")?);
             }
@@ -323,7 +338,7 @@ impl Audio {
             let mut next = if pending.is_empty() {
                 EOS
             } else {
-                gpu.audio_step(&pending, rows, mask)?
+                gpu.audio_step(&pending, &rows, mask)?
             };
             pending.clear();
             if voice && last {

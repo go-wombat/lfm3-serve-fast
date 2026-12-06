@@ -938,3 +938,16 @@ extern "C" int synth_gpu(const float *features, int frames, float2 *bins,
   CHECK(cudaMemcpyAsync(host,pcm,n*sizeof(short),cudaMemcpyDeviceToHost,stream));
   return cudaStreamSynchronize(stream);
 }
+
+__global__ void pack_audio_rows(const float *src, B *dst) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  dst[i] = B(src[i]);
+}
+extern "C" int pack_audio(const float *src, B *dst, int rows) {
+  pack_audio_rows<<<rows * 8, 256, 0, stream>>>(src, dst);
+  return cudaStreamSynchronize(stream);
+}
+extern "C" int download(const void *src, void *dst, size_t bytes) {
+  CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream));
+  return cudaStreamSynchronize(stream);
+}

@@ -19,6 +19,9 @@ extern "C" {
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
+    fn pack_audio(src: *const f32, dst: P, rows: i32) -> i32;
+    #[cfg(target_arch = "aarch64")]
+    fn download(src: P, dst: P, bytes: usize) -> i32;
     fn mel_gpu(samples: P, count: i32, frames: i32, x: P, bins: P, out: P) -> i32;
     fn synth_gpu(
         features: *const c_void,
@@ -786,8 +789,10 @@ impl Engine {
         }
         Ok(())
     }
-    pub fn audio_step(&self, ids: &[u32], rows: &[half::bf16], mask: i32) -> Result<u32> {
-        let mut rows = rows;
+    pub fn audio_step(&self, ids: &[u32], rows: &[AudioRows], mask: i32) -> Result<u32> {
+        let mut rows = rows
+            .iter()
+            .flat_map(|r| (r.start..r.end).map(move |i| r.buf.0.wrapping_byte_add(i * 4096)));
         for chunk in ids.chunks(CHUNK) {
             let extra = if chunk.len() > 32 {
                 Some(Workspace::new(chunk.len())?)
@@ -798,26 +803,11 @@ impl Engine {
             unsafe {
                 check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
                 embed(self.vocab.0, self.ids.0, w.x.0, chunk.len() as i32);
-                let mut i = 0;
-                while i < chunk.len() {
-                    if !matches!(chunk[i], 125031 | 125032) {
-                        i += 1;
-                        continue;
+                for (i, &id) in chunk.iter().enumerate() {
+                    if id == 125031 {
+                        let row = rows.next().ok_or("missing audio embeddings")?;
+                        check(copy_state(w.x.0.byte_add(i * 4096), row, 4096))?;
                     }
-                    let start = i;
-                    while i < chunk.len() && matches!(chunk[i], 125031 | 125032) {
-                        i += 1;
-                    }
-                    let n = (i - start) * 2048;
-                    if rows.len() < n {
-                        return Err("missing audio embeddings".into());
-                    }
-                    check(upload(
-                        w.x.0.byte_add(start * 4096),
-                        rows.as_ptr().cast(),
-                        n * 2,
-                    ))?;
-                    rows = &rows[n..];
                 }
                 self.layers_forward(w, chunk.len() as i32, true, mask)?;
                 if extra.is_some() {
@@ -842,11 +832,24 @@ impl Engine {
     }
 }
 
+pub struct AudioRows {
+    buf: Buf,
+    start: usize,
+    end: usize,
+}
+impl AudioRows {
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+    pub fn skip(&mut self, n: usize) {
+        self.start = (self.start + n).min(self.end);
+    }
+}
 pub fn encode_audio(
     session: &mut ort::session::Session,
     samples: &[f32],
     frames: usize,
-) -> Result<Vec<half::bf16>> {
+) -> Result<AudioRows> {
     use ort::value::{Shape, TensorRefMut};
     let input = Buf::new(samples.len() * 4)?;
     check(unsafe { upload(input.0, samples.as_ptr().cast(), samples.len() * 4) })?;
@@ -864,28 +867,35 @@ pub fn encode_audio(
         )
     })?;
     let shape = Shape::new([1, 128, frames as i64]);
-    let view = unsafe {
-        TensorRefMut::<f32>::from_raw(
-            ort::memory::MemoryInfo::new(
-                ort::memory::AllocationDevice::CUDA,
-                0,
-                ort::memory::AllocatorType::Device,
-                ort::memory::MemoryType::Default,
-            )?,
-            mel.0,
-            shape,
-        )?
-    };
+    #[cfg(target_arch = "x86_64")]
+    let view = unsafe { TensorRefMut::<f32>::from_raw(audio_memory()?, mel.0, shape)? };
     #[cfg(target_arch = "aarch64")]
-    let view = view.to(ort::memory::AllocationDevice::CPU, 0)?;
-    let out = session.run(ort::inputs![&*view])?;
-    Ok(out[0]
-        .try_extract_tensor::<f32>()?
-        .1
-        .iter()
-        .copied()
-        .map(half::bf16::from_f32)
-        .collect())
+    let view = {
+        let mut host = vec![0f32; 128 * frames];
+        check(unsafe { download(mel.0, host.as_mut_ptr().cast(), host.len() * 4) })?;
+        ort::value::Tensor::from_array((shape, host))?
+    };
+    let mut binding = session.create_binding()?;
+    binding.bind_input(session.inputs()[0].name(), &view)?;
+    binding.bind_output_to_device(session.outputs()[0].name(), &audio_memory()?)?;
+    let out = session.run_binding(&binding)?;
+    let values = out[0].downcast_ref::<ort::value::TensorValueType<f32>>()?;
+    let end = values.shape().num_elements() / 2048;
+    let buf = Buf::new(end * 4096)?;
+    #[cfg(target_arch = "x86_64")]
+    check(unsafe { pack_audio(values.data_ptr().cast(), buf.0, end as i32) })?;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rows: Vec<_> = values
+            .try_extract_tensor()?
+            .1
+            .iter()
+            .copied()
+            .map(half::bf16::from_f32)
+            .collect();
+        check(unsafe { upload(buf.0, rows.as_ptr().cast(), rows.len() * 2) })?;
+    }
+    Ok(AudioRows { buf, start: 0, end })
 }
 
 pub fn synth_audio(
