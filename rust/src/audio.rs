@@ -1,6 +1,6 @@
 mod signal;
 use crate::{
-    gpu::{Engine, SpeechTable},
+    gpu::{audio_memory, Engine, SpeechSampler, SpeechTable},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -135,47 +135,29 @@ impl Audio {
         }
         Ok(Input { rows, speech })
     }
-    fn frame(&mut self, h: Vec<f32>, history: &[Codes]) -> Result<Codes> {
+    fn frame(&mut self, gpu: &Engine, sampler: &mut SpeechSampler, frame: usize) -> Result<Codes> {
         let mut rng = rand::thread_rng();
-        let mut order: [usize; 12] = std::array::from_fn(|i| i);
+        let mut order: [i32; 12] = std::array::from_fn(|i| i as i32);
         order.shuffle(&mut rng);
         let mut codes = [0i64; 12];
         let mut masked = [true; 12];
-        for group in order.chunks(4) {
-            let out = self.depth.run(ort::inputs![
-                Tensor::from_array(([1, 2048], h.clone()))?,
-                Tensor::from_array(([1, 12], codes.to_vec()))?,
-                Tensor::from_array(([1, 12], masked.to_vec()))?
-            ])?;
-            let logits = out[0].try_extract_tensor::<f32>()?.1;
-            for &b in group {
-                let mut seen = [false; 2017];
-                for prev in history.iter().rev().take(4096) {
-                    seen[prev[b] as usize] = true
-                }
-                let mut scores: Vec<_> = logits[b * 2017..(b + 1) * 2017]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &x)| {
-                        (
-                            i,
-                            if !seen[i] {
-                                x
-                            } else if x < 0. {
-                                x * 1.1
-                            } else {
-                                x / 1.1
-                            },
-                        )
-                    })
-                    .collect();
-                scores.select_nth_unstable_by(128, |a, b| b.1.total_cmp(&a.1));
-                let max = scores[..128]
-                    .iter()
-                    .map(|v| v.1)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let best = scores[..128].choose_weighted(&mut rng, |v| (v.1 - max).exp());
-                codes[b] = best?.0 as i64;
+        let mut binding = self.depth.create_binding()?;
+        sampler.bind_hidden(gpu, &mut binding, self.depth.inputs()[0].name())?;
+        binding.bind_output_to_device(self.depth.outputs()[0].name(), &audio_memory()?)?;
+        for group in order.chunks_exact(4) {
+            binding.bind_input(
+                self.depth.inputs()[1].name(),
+                &Tensor::from_array(([1, 12], codes.to_vec()))?,
+            )?;
+            binding.bind_input(
+                self.depth.inputs()[2].name(),
+                &Tensor::from_array(([1, 12], masked.to_vec()))?,
+            )?;
+            let out = self.depth.run_binding(&binding)?;
+            let drawn = sampler.draw(&out[0], frame, group.try_into()?)?;
+            for (&b, id) in group.iter().zip(drawn) {
+                let b = b as usize;
+                codes[b] = id as i64;
                 if codes[b] == 2016 {
                     return Ok([2016; 12]);
                 }
@@ -230,13 +212,14 @@ impl Audio {
         let mut speaking = marker == SPEECH;
         let mut slots = 6;
         let mut frames = vec![];
+        let mut sampler = SpeechSampler::new()?;
         let mut sent = 0;
         let mut count = 0;
         while count < limit {
             let mut speech_codes = None;
             let alternate = mixed;
             if speaking {
-                let codes = self.frame(gpu.hidden()?, &frames)?;
+                let codes = self.frame(gpu, &mut sampler, frames.len())?;
                 if codes[0] == 2016 {
                     mixed = false;
                     speaking = false;

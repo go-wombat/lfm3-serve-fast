@@ -797,3 +797,65 @@ __global__ void mix_kernel(B *x, const B *anchor, float weight) {
 extern "C" void mix_input(B *x, const B *anchor, float weight, int n) {
   mix_kernel<<<n * 8, 256, 0, stream>>>(x, anchor, weight);
 }
+
+// One block samples one of the four codebooks unmasked in this pass.
+struct Draws { int book[4]; float u[4]; };
+__global__ void draw_codes(const float *logits, int *last, int frame,
+                           Draws draws, int *out) {
+  using Sort = cub::BlockRadixSort<float, 256, 8, int>;
+  __shared__ Sort::TempStorage temp;
+  __shared__ float top[128];
+  __shared__ int ids[128];
+  int b = draws.book[blockIdx.x], t = threadIdx.x;
+  float score[8];
+  int id[8];
+  for (int j = 0; j < 8; ++j) {
+    int i = t + j * 256;
+    id[j] = i;
+    score[j] = -INFINITY;
+    if (i < 2017) {
+      int k = b * 2017 + i;
+      float x = logits[k];
+      if (frame == 0) last[k] = 0;
+      if (last[k] > max(0, frame - 4096)) x = x < 0 ? x * 1.1f : x / 1.1f;
+      score[j] = x;
+    }
+  }
+  Sort(temp).SortDescendingBlockedToStriped(score, id);
+  __shared__ float best;
+  if (!t) best = score[0];
+  __syncthreads();
+  if (t < 128) {
+    top[t] = expf(score[0] - best);
+    ids[t] = id[0];
+  }
+  __syncthreads();
+  if (!t) {
+    float total = 0;
+    for (float p : top) total += p;
+    float r = draws.u[blockIdx.x] * total;
+    int i = 0;
+    while (i < 127 && (r -= top[i]) >= 0) ++i;
+    out[blockIdx.x] = ids[i];
+    last[b * 2017 + ids[i]] = frame + 1;
+  }
+}
+extern "C" int sample_speech(const float *logits, int *last, int frame,
+                             const int *book, const float *u, int *tmp, int *out) {
+  Draws draws;
+  for (int i = 0; i < 4; ++i) {
+    draws.book[i] = book[i];
+    draws.u[i] = u[i];
+  }
+  draw_codes<<<4, 256, 0, stream>>>(logits, last, frame, draws, tmp);
+  CHECK(cudaMemcpyAsync(out, tmp, 4 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+  return cudaStreamSynchronize(stream);
+}
+__global__ void cast_hidden(const B *src, float *out) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  out[i] = float(src[i]);
+}
+extern "C" int speech_hidden(const B *src, float *out) {
+  cast_hidden<<<8, 256, 0, stream>>>(src, out);
+  return cudaStreamSynchronize(stream);
+}

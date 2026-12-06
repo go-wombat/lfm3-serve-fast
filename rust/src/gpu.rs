@@ -19,6 +19,18 @@ extern "C" {
     fn upload(p: P, src: *const c_void, n: usize) -> i32;
     fn copy_state(dst: P, src: P, n: usize) -> i32;
     fn clear(p: P, n: usize) -> i32;
+    fn sample_speech(
+        logits: *const c_void,
+        last: P,
+        frame: i32,
+        book: *const i32,
+        u: *const f32,
+        tmp: P,
+        out: *mut i32,
+    ) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    fn speech_hidden(src: P, out: P) -> i32;
+    #[cfg(target_arch = "aarch64")]
     fn read_hidden(p: P, out: *mut half::bf16) -> i32;
     fn read_id(p: P, out: *mut u32) -> i32;
     fn begin_graph() -> i32;
@@ -642,6 +654,92 @@ impl Engine {
     }
 }
 
+pub fn audio_memory() -> Result<ort::memory::MemoryInfo> {
+    use ort::memory::*;
+    #[cfg(target_arch = "x86_64")]
+    let device = AllocationDevice::CUDA;
+    #[cfg(target_arch = "aarch64")]
+    let device = AllocationDevice::CPU;
+    Ok(MemoryInfo::new(
+        device,
+        0,
+        AllocatorType::Device,
+        MemoryType::Default,
+    )?)
+}
+
+pub struct SpeechSampler {
+    last: Buf,
+    scratch: Buf,
+    #[cfg(target_arch = "x86_64")]
+    hidden: Buf,
+}
+impl SpeechSampler {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            last: Buf::new(12 * 2017 * 4)?,
+            scratch: Buf::new(16)?,
+            #[cfg(target_arch = "x86_64")]
+            hidden: Buf::new(2048 * 4)?,
+        })
+    }
+    pub fn bind_hidden(
+        &mut self,
+        gpu: &Engine,
+        binding: &mut ort::session::IoBinding,
+        name: &str,
+    ) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        let h = unsafe {
+            check(speech_hidden(gpu.decode.y.0, self.hidden.0))?;
+            ort::value::TensorRefMut::<f32>::from_raw(
+                audio_memory()?,
+                self.hidden.0,
+                ort::value::Shape::new([1, 2048]),
+            )?
+        };
+        #[cfg(target_arch = "aarch64")]
+        let h = ort::value::Tensor::from_array(([1, 2048], gpu.hidden()?))?;
+        binding.bind_input(name, &h)?;
+        Ok(())
+    }
+    pub fn draw(
+        &mut self,
+        logits: &ort::value::DynValue,
+        frame: usize,
+        books: [i32; 4],
+    ) -> Result<[i32; 4]> {
+        let values = logits.downcast_ref::<ort::value::TensorValueType<f32>>()?;
+        if values.shape().num_elements() != 12 * 2017 {
+            return Err("wrong depth logits shape".into());
+        }
+        #[cfg(target_arch = "x86_64")]
+        let ptr = values.data_ptr();
+        #[cfg(target_arch = "aarch64")]
+        let copy = {
+            let b = Buf::new(12 * 2017 * 4)?;
+            check(unsafe { upload(b.0, values.data_ptr(), 12 * 2017 * 4) })?;
+            b
+        };
+        #[cfg(target_arch = "aarch64")]
+        let ptr = copy.0;
+        let u: [f32; 4] = rand::random();
+        let mut out = [0; 4];
+        check(unsafe {
+            sample_speech(
+                ptr,
+                self.last.0,
+                frame as i32,
+                books.as_ptr(),
+                u.as_ptr(),
+                self.scratch.0,
+                out.as_mut_ptr(),
+            )
+        })?;
+        Ok(out)
+    }
+}
+
 pub struct SpeechTable(Buf);
 impl SpeechTable {
     pub fn load(bytes: &[u8]) -> Result<Self> {
@@ -725,7 +823,8 @@ impl Engine {
         }
         self.token()
     }
-    pub fn hidden(&self) -> Result<Vec<f32>> {
+    #[cfg(target_arch = "aarch64")]
+    fn hidden(&self) -> Result<Vec<f32>> {
         let mut h = vec![half::bf16::ZERO; 2048];
         check(unsafe { read_hidden(self.decode.y.0, h.as_mut_ptr()) })?;
         Ok(h.into_iter().map(f32::from).collect())
