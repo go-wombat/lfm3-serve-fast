@@ -547,6 +547,12 @@ __global__ void short_prompt(const U *__restrict__ w, const B *__restrict__ x,
         y[token * rows + row + 8 * (i / 2)] = B(acc[j][i]);
     }
 }
+template <int tiles>
+static void down_prompt(const U *w, const B *x, B *y, int n, int rows) {
+  constexpr int tokens = tiles * 8;
+  dim3 grid(rows / 16, (n + tokens - 1) / tokens);
+  short_prompt<7680, tiles, true><<<grid, 32, 0, stream>>>(w, x, y, n, rows);
+}
 constexpr int short_limit = 32, direct_limit = 96;
 extern "C" size_t scratch_bytes(int n) {
   if (n <= short_limit)
@@ -604,14 +610,17 @@ extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
     else
       project<false, 7680>
           <<<rows * 32 / threads, threads, 0, stream>>>(w, x, y, rows);
-  } else if (n <= short_limit) {
-    if (k == 2048)
-      short_prompt<2048><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
-    else
-      short_prompt<7680><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
   } else if (n <= direct_limit && k == 7680) {
-    dim3 grid(rows / 16, (n + 31) / 32);
-    short_prompt<7680, 4, true><<<grid, 32, 0, stream>>>(w, x, y, n, rows);
+    // The down projection has only 128 row tiles. Split tokens across
+    // more warps while keeping each dot product in its original order.
+    if (n <= 16)
+      down_prompt<1>(w, x, y, n, rows);
+    else if (n <= short_limit)
+      down_prompt<2>(w, x, y, n, rows);
+    else
+      down_prompt<3>(w, x, y, n, rows);
+  } else if (n <= short_limit) {
+    short_prompt<2048><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
   } else if (n <= direct_limit && rows > 2048) {
     if (n <= 64)
       short_prompt<2048, 8><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
