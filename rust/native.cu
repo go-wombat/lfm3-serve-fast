@@ -836,14 +836,25 @@ extern "C" void mix_input(B *x, const B *anchor, float weight, int n) {
 }
 
 // One block samples one of the four codebooks unmasked in this pass.
-struct Draws { int book[4]; float u[4]; };
+struct Books { int id[4]; };
+struct Draws { float u[4]; };
+__global__ void select_books(int *ids, Books books, bool first) {
+  int i = threadIdx.x;
+  if (first && i < 12) ids[i] = -1;
+  if (i < 4) ids[12+i] = books.id[i];
+}
+extern "C" void speech_group(int *ids, const int *books, int first) {
+  Books group;
+  for (int i = 0; i < 4; ++i) group.id[i] = books[i];
+  select_books<<<1,16,0,stream>>>(ids,group,first);
+}
 __global__ void draw_codes(const float *logits, int *last, int frame,
                            Draws draws, int *out) {
   using Sort = cub::BlockRadixSort<float, 256, 8, int>;
   __shared__ Sort::TempStorage temp;
   __shared__ float top[128];
   __shared__ int ids[128];
-  int b = draws.book[blockIdx.x], t = threadIdx.x;
+  int b = out[12+blockIdx.x], t = threadIdx.x;
   float score[8];
   int id[8];
   for (int j = 0; j < 8; ++j) {
@@ -873,19 +884,18 @@ __global__ void draw_codes(const float *logits, int *last, int frame,
     float r = draws.u[blockIdx.x] * total;
     int i = 0;
     while (i < 127 && (r -= top[i]) >= 0) ++i;
-    out[blockIdx.x] = ids[i];
+    out[b] = ids[i];
     last[b * 2017 + ids[i]] = frame + 1;
   }
 }
-extern "C" int sample_speech(const float *logits, int *last, int frame,
-                             const int *book, const float *u, int *tmp, int *out) {
+extern "C" void sample_speech(const float *logits, int *last, int frame,
+                              const float *u, int *ids) {
   Draws draws;
-  for (int i = 0; i < 4; ++i) {
-    draws.book[i] = book[i];
-    draws.u[i] = u[i];
-  }
-  draw_codes<<<4, 256, 0, stream>>>(logits, last, frame, draws, tmp);
-  CHECK(cudaMemcpyAsync(out, tmp, 4 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+  for (int i = 0; i < 4; ++i) draws.u[i] = u[i];
+  draw_codes<<<4, 256, 0, stream>>>(logits, last, frame, draws, ids);
+}
+extern "C" int read_speech(const int *ids, int *out) {
+  CHECK(cudaMemcpyAsync(out, ids, 12*sizeof(int), cudaMemcpyDeviceToHost, stream));
   return cudaStreamSynchronize(stream);
 }
 // LFM3-Audio depth decoder. Each row is one codebook of the same frame.

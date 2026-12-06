@@ -2,6 +2,9 @@ use super::*;
 use rand::seq::SliceRandom;
 
 extern "C" {
+    fn speech_group(ids: P, books: *const i32, first: i32);
+    fn sample_speech(logits: P, last: P, frame: i32, u: *const f32, ids: P);
+    fn read_speech(ids: P, out: *mut i32) -> i32;
     fn depth_input(p: P, bias: P, mask: P, books: P, ids: P, x: P);
     fn depth_norm(x: P, add: P, w: P, y: P, stride: i32);
     fn depth_attention(q: P, k: P, v: P, gate: P, qw: P, kw: P, y: P);
@@ -182,26 +185,29 @@ impl Depth {
         }
         let mut order: [i32; 12] = std::array::from_fn(|i| i as i32);
         order.shuffle(&mut rand::rng());
-        // First 12 entries are known codes (-1 for masked), last four select the heads.
-        let mut ids = [-1i32; 16];
-        for group in order.chunks_exact(4) {
-            ids[12..].copy_from_slice(group);
+        // Keep intermediate codes on the device. The next round consumes them
+        // on the same stream, so only the completed frame needs a host read.
+        let graph = self.graph.as_ref().unwrap().0;
+        for (round, group) in order.chunks_exact(4).enumerate() {
+            let u: [f32; 4] = rand::random();
             unsafe {
-                check(upload(
+                speech_group(self.ids.0, group.as_ptr(), (round == 0) as i32);
+                check(replay(graph))?;
+                sample_speech(
+                    self.logits.0,
+                    sampler.last.0,
+                    frame as i32,
+                    u.as_ptr(),
                     self.ids.0,
-                    ids.as_ptr().cast(),
-                    std::mem::size_of_val(&ids),
-                ))?;
-                check(replay(self.graph.as_ref().unwrap().0))?;
-            }
-            let drawn = sampler.draw(self.logits.0, frame, group.try_into()?)?;
-            for (&book, id) in group.iter().zip(drawn) {
-                if id == 2016 {
-                    return Ok([2016; 12]);
-                }
-                ids[book as usize] = id;
+                );
             }
         }
-        Ok(std::array::from_fn(|i| ids[i] as i64))
+        let mut ids = [0; 12];
+        check(unsafe { read_speech(self.ids.0, ids.as_mut_ptr()) })?;
+        Ok(if ids.contains(&2016) {
+            [2016; 12]
+        } else {
+            ids.map(i64::from)
+        })
     }
 }

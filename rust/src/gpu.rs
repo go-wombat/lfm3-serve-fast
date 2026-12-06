@@ -29,15 +29,6 @@ extern "C" {
     fn clear(p: P, n: usize) -> i32;
     fn mel_gpu(samples: P, count: i32, frames: i32, x: P, bins: P, out: P) -> i32;
     fn audio_mm(w: P, x: P, y: P, rows: i32, k: i32, n: i32) -> i32;
-    fn sample_speech(
-        logits: *const c_void,
-        last: P,
-        frame: i32,
-        book: *const i32,
-        u: *const f32,
-        tmp: P,
-        out: *mut i32,
-    ) -> i32;
     fn read_id(p: P, out: *mut u32) -> i32;
     fn begin_graph() -> i32;
     fn end_graph(g: *mut P) -> i32;
@@ -711,30 +702,12 @@ impl Engine {
 
 pub struct SpeechSampler {
     last: Buf,
-    scratch: Buf,
 }
 impl SpeechSampler {
     pub fn new() -> Result<Self> {
         Ok(Self {
             last: Buf::new(12 * 2017 * 4)?,
-            scratch: Buf::new(16)?,
         })
-    }
-    fn draw(&mut self, ptr: P, frame: usize, books: [i32; 4]) -> Result<[i32; 4]> {
-        let u: [f32; 4] = rand::random();
-        let mut out = [0; 4];
-        check(unsafe {
-            sample_speech(
-                ptr,
-                self.last.0,
-                frame as i32,
-                books.as_ptr(),
-                u.as_ptr(),
-                self.scratch.0,
-                out.as_mut_ptr(),
-            )
-        })?;
-        Ok(out)
     }
 }
 
