@@ -16,7 +16,7 @@ ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:${PATH}
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs compile-cuda.sh native.cu prefill.cuh ./
+COPY Cargo.toml Cargo.lock build.rs compile-cuda.sh native.cu prefill.cuh draft.cuh verify.cuh ./
 COPY src ./src
 RUN sh compile-cuda.sh && cargo build --release --locked \
     && mkdir /out && cp target/release/lfm3 liblfm.so /out/

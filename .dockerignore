@@ -5,5 +5,7 @@
 !compile-cuda.sh
 !native.cu
 !prefill.cuh
+!draft.cuh
+!verify.cuh
 !src/
 !dist/

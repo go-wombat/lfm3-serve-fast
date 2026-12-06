@@ -4,7 +4,7 @@ set -eu
 case "${CUDA_ARCH:-portable}" in
   portable)
     supported=$(nvcc --list-gpu-code)
-    set -- -gencode=arch=compute_80,code=compute_80
+    set -- -gencode=arch=compute_80,code=compute_80 -gencode=arch=compute_89,code=compute_89
     for sm in 80 86 87 89 90 100 120; do
       if echo "$supported" | grep -qx "sm_$sm"; then
         set -- "$@" "-gencode=arch=compute_$sm,code=sm_$sm"

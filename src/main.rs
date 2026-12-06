@@ -7,12 +7,17 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let usage = "usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS [--layer-loop [START END PASSES [SCALE]] | --loop-adapter FILE | --adapter FILE]";
+    let usage = "usage: lfm3 MODEL.gguf TOKENIZER_DIR LISTEN_ADDRESS [--dspark DIR | --layer-loop [START END PASSES [SCALE]] | --loop-adapter FILE | --adapter FILE]";
     if args.len() < 4 {
         return Err(usage.into());
     }
+    let mut draft = None;
     let looping = match &args[4..] {
         [] => None,
+        [flag, dir] if flag == "--dspark" => {
+            draft = Some(Path::new(dir));
+            None
+        }
         [flag, path] if flag == "--loop-adapter" || flag == "--adapter" => {
             let single = flag == "--adapter";
             Some(gpu::LayerLoop {
@@ -53,5 +58,5 @@ fn main() -> Result<()> {
         }
         _ => return Err(usage.into()),
     };
-    chat::Chat::load(Path::new(&args[1]), Path::new(&args[2]), looping)?.serve(&args[3])
+    chat::Chat::load(Path::new(&args[1]), Path::new(&args[2]), looping, draft)?.serve(&args[3])
 }

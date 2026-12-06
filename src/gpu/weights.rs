@@ -23,14 +23,23 @@ impl Weights {
         })
     }
     pub(super) fn bytes(&self, name: &str, shape: &[usize]) -> Result<&[u8]> {
+        self.typed(name, shape, "BF16", 2)
+    }
+    pub(super) fn typed(
+        &self,
+        name: &str,
+        shape: &[usize],
+        dtype: &str,
+        width: usize,
+    ) -> Result<&[u8]> {
         let t = &self.header[name];
-        if t["dtype"] != "BF16" || t["shape"] != serde_json::json!(shape) {
-            return Err(format!("expected BF16 {shape:?} for {name}").into());
+        if t["dtype"] != dtype || t["shape"] != serde_json::json!(shape) {
+            return Err(format!("expected {dtype} {shape:?} for {name}").into());
         }
         let [a, b]: [usize; 2] = serde_json::from_value(t["data_offsets"].clone())?;
         self.file[self.start..]
             .get(a..b)
-            .filter(|s| s.len() == shape.iter().product::<usize>() * 2)
+            .filter(|s| s.len() == shape.iter().product::<usize>() * width)
             .ok_or_else(|| format!("invalid offsets for {name}").into())
     }
     pub(super) fn get(&self, name: &str, shape: &[usize]) -> Result<Buf> {

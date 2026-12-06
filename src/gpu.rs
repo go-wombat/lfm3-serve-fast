@@ -1,4 +1,6 @@
 mod adapter;
+mod dspark;
+use dspark::DSpark;
 mod codec;
 mod encoder;
 pub use encoder::Encoder;
@@ -40,10 +42,10 @@ extern "C" {
     fn embed(w: P, ids: P, y: P, n: i32);
     fn embed_speech(table: P, ids: *const i64, y: P);
     fn scratch_bytes(n: i32) -> usize;
-    fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32) -> i32;
+    fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32, verify: bool) -> i32;
     fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
     fn silu(g: P, u: P, n: i32);
-    fn conv(x: P, w: P, state: P, y: P, n: i32);
+    fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool);
     fn attention(
         q: P,
         k: P,
@@ -58,6 +60,7 @@ extern "C" {
         cap: i32,
         local: i32,
         n: i32,
+        verify: bool,
     );
     fn pack_vocabulary(vocab: P, codes: P, scale: P) -> i32;
     fn remember(ids: P, n: i32, seen: P);
@@ -276,6 +279,7 @@ struct Checkpoint {
     saved: Vec<Buf>,
 }
 enum Output {
+    Verify,
     CacheOnly,
     Hidden,
     Token,
@@ -290,6 +294,7 @@ pub struct Sampling {
 }
 #[derive(Default)]
 struct Cache {
+    draft: Option<dspark::State>,
     sampling: Option<Sampling>,
     seen: Option<Buf>,
     lazy: bool,
@@ -327,6 +332,7 @@ impl Workspace {
     }
 }
 pub struct Engine {
+    draft: Option<DSpark>,
     adapter: Option<adapter::Adapter>,
     cache: Cache,
     layers: Vec<Rc<Layer>>,
@@ -340,7 +346,7 @@ pub struct Engine {
     scores: Buf,
 }
 impl Engine {
-    pub fn load(path: &Path, looping: Option<LayerLoop>) -> Result<Self> {
+    pub fn load(path: &Path, looping: Option<LayerLoop>, draft: Option<&Path>) -> Result<Self> {
         check(unsafe { init() })?;
         let f = FileMap::open(path)?;
         let mut layers = Vec::with_capacity(24);
@@ -371,7 +377,11 @@ impl Engine {
                 cfg.start, cfg.end, cfg.passes, cfg.scale
             );
         }
-        let decode = Workspace::new(32)?;
+        let draft = draft.map(DSpark::load).transpose()?;
+        let mut decode = Workspace::new(32)?;
+        if draft.is_some() {
+            decode.scratch = Buf::new(8 * 16 * 256 * 130 * 4)?;
+        }
         decode.b.zero()?;
         let gates: Vec<_> = layers.iter().map(|l| l.gate.0).collect();
         let downs: Vec<_> = layers.iter().map(|l| l.down.0).collect();
@@ -389,6 +399,7 @@ impl Engine {
         let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
         check(unsafe { pack_vocabulary(vocab.0, codes.0, scale.0) })?;
         Ok(Self {
+            draft,
             adapter,
             cache: Cache::default(),
             layers,
@@ -428,7 +439,7 @@ impl Engine {
                         return Buf::virtual_kv(2048 * capacity);
                     }
                     Buf::new(match l.op {
-                        Op::Conv { .. } => 7 * 2048 * 2,
+                        Op::Conv { .. } => (if self.draft.is_some() { 22 } else { 7 }) * 2048 * 2,
                         Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
                     })
                 })
@@ -436,6 +447,9 @@ impl Engine {
             self.cache.states = states;
             self.cache.capacity = capacity;
             self.cache.lazy = lazy;
+            if let Some(d) = &self.draft {
+                self.cache.draft = Some(dspark::State::new(self, d)?);
+            }
         }
         self.pos.zero()
     }
@@ -448,7 +462,7 @@ impl Engine {
             let (planes, bytes, start) = match layer.op {
                 Op::Att { local: false, .. } => continue,
                 Op::Att { local: true, .. } => (2, WINDOW * 1024, (offset - WINDOW) % RING * 1024),
-                Op::Conv { .. } => (1, state.1, 0),
+                Op::Conv { .. } => (1, 7 * 4096, 0),
             };
             if index == buffers.len() {
                 buffers.push(Buf::new(planes * bytes)?)
@@ -486,16 +500,17 @@ impl Engine {
         )
     }
     unsafe fn layers_forward(&self, work: &Workspace, n: i32, output_kind: Output) -> Result<()> {
+        let verify = matches!(output_kind, Output::Verify);
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
             // The final layer is a seven-tap convolution followed by token-local
             // operations. Only its last output and seven history rows survive.
             let last = index + 1 == self.layers.len();
-            let skip = if last { (n - 7).max(0) } else { 0 };
+            let skip = if last && !verify { (n - 7).max(0) } else { 0 };
             let x = x.byte_add(skip as usize * 4096);
             let n = n - skip;
             let proj = |w: &Buf, input, out, k, rows| {
-                check(linear(w.0, input, out, work.scratch.0, n, k, rows))
+                check(linear(w.0, input, out, work.scratch.0, n, k, rows, verify))
             };
             let (extra, changed) = if let Some(ad) = &self.adapter {
                 let (start, changed) = ad.prepare(index, x, n)?;
@@ -508,7 +523,7 @@ impl Engine {
                 (None, false)
             };
             // A bridge invalidates the preceding fused normalization.
-            if index == 0 || skip > 0 || changed {
+            if index == 0 || skip > 0 || (last && n > 7) || changed {
                 rms_norm(x, l.before.0, y, n, 0);
             }
             match &l.op {
@@ -518,7 +533,7 @@ impl Engine {
                     output,
                 } => {
                     proj(input, y, a, 2048, 6144)?;
-                    conv(a, filter.0, state.0, z, n);
+                    conv(a, filter.0, state.0, z, n, verify);
                     if last && matches!(output_kind, Output::CacheOnly) {
                         break;
                     }
@@ -560,6 +575,7 @@ impl Engine {
                         },
                         *local as i32,
                         n,
+                        verify,
                     );
                     proj(output, z, y, 2048, 2048)?;
                 }
@@ -581,6 +597,24 @@ impl Engine {
             } else {
                 residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
             }
+            if let Some(d) = &self.draft {
+                d.tap(index, x, n as usize)?;
+            }
+        }
+        if verify {
+            rms_norm(x, self.last.0, y, n, 0);
+            dspark::multihead(
+                self.vocab.0,
+                self.codes.0,
+                self.scale.0,
+                y,
+                self.draft.as_ref().unwrap().scores.0,
+                work.scratch.0,
+                self.ids.0,
+                self.pos.0,
+                n,
+            );
+            return Ok(());
         }
         if !matches!(output_kind, Output::CacheOnly) {
             rms_norm(x.byte_add((n as usize - 1) * 4096), self.last.0, y, 1, 0);
@@ -650,6 +684,9 @@ impl Engine {
         for state in &mut self.cache.states {
             state.resize_kv(ids.len())?;
         }
+        if let Some(d) = &mut self.cache.draft {
+            d.resize(ids.len() + 8)?;
+        }
         if let Some(slot) = hit {
             self.snapshot(slot, offset, true)?;
             unsafe { advance(self.pos.0, offset as i32) }
@@ -670,6 +707,8 @@ impl Engine {
         } else {
             None
         };
+        let mut pending = 0;
+        let mut last_chunk = 0;
         while offset < ids.len() {
             let mut end = (offset + CHUNK).min(ids.len());
             if offset < boundary {
@@ -685,6 +724,15 @@ impl Engine {
                     chunk.len() as i32,
                     end == ids.len(),
                 )?;
+                if let (Some(d), Some(state)) = (&self.draft, &self.cache.draft) {
+                    last_chunk = chunk.len();
+                    pending = if end == ids.len() {
+                        chunk.len().min(8)
+                    } else {
+                        0
+                    };
+                    d.prefill(self, state, offset, chunk.len() - pending)?;
+                }
             }
             offset = end;
             if boundary > 0 && (offset == boundary || offset == tail) {
@@ -697,6 +745,9 @@ impl Engine {
             }
         }
         drop(prompt);
+        if self.draft.is_some() {
+            return self.speculate(ids.len(), pending, last_chunk, limit, emit);
+        }
         for i in 0..limit {
             if i != 0 {
                 let row = ids.len() + i - 1;

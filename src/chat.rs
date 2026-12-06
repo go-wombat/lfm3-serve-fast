@@ -65,7 +65,12 @@ struct Prompt {
     think: bool,
 }
 impl Chat {
-    pub fn load(model: &Path, root: &Path, looping: Option<LayerLoop>) -> Result<Self> {
+    pub fn load(
+        model: &Path,
+        root: &Path,
+        looping: Option<LayerLoop>,
+        draft: Option<&Path>,
+    ) -> Result<Self> {
         let tok = Tokenizer::from_file(&root.join("tokenizer.json"))?;
         // Build lazy BPE tables before accepting the first request.
         tok.encode("<|startoftext|><|im_start|>user\nHello<|im_end|>")?;
@@ -90,13 +95,16 @@ impl Chat {
                     ["model_type"]
                     == "lfm3_audio"
             {
+                if draft.is_some() {
+                    return Err("--dspark requires LFM3-1.7B text weights".into());
+                }
                 Some(Audio::load(root)?)
             } else {
                 None
             },
             tok,
             env,
-            engine: Engine::load(model, looping)?,
+            engine: Engine::load(model, looping, draft)?,
         })
     }
 }

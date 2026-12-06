@@ -1,0 +1,262 @@
+use super::*;
+extern "C" {
+    fn spark_supported() -> i32;
+    fn download(dst: P, src: P, n: usize) -> i32;
+    pub(super) fn multihead(w: P, c: P, s: P, x: P, sc: P, tmp: P, id: P, pos: P, n: i32);
+    fn pack_bias(x: P, y: P) -> i32;
+    fn spark_bytes() -> usize;
+    fn spark_pack(x: P, w: P, tmp: P, rows: i32, k: i32) -> i32;
+    fn spark_run(
+        model: *const P,
+        d: P,
+        vocab: P,
+        taps: P,
+        ids: P,
+        offset: i32,
+        n: i32,
+        only: i32,
+        states: *const P,
+        cap: i32,
+    ) -> i32;
+}
+pub(super) struct DSpark {
+    _weights: Vec<Buf>,
+    ptr: Vec<P>,
+    work: Buf,
+    ids: Buf,
+    taps: Buf,
+    pub(super) scores: Buf,
+}
+pub(super) struct State {
+    verify: Vec<Graph>,
+    draft: Vec<Graph>,
+    kv: Vec<Buf>,
+    cap: usize,
+}
+impl DSpark {
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        if unsafe { spark_supported() } == 0 {
+            return Err("DSpark requires FP8 Tensor Cores (SM 89 or newer)".into());
+        }
+        let f = Weights::open(path)?;
+        let tmp = Buf::new(32000 * 2048)?;
+        let mut weights = vec![];
+        // Pointer order matches Model and Layer in draft.cuh.
+        let matrix = |name: &str, rows: usize, k: usize| -> Result<Buf> {
+            let x = f.get(name, &[rows, k])?;
+            let y = Buf::new(rows * (k + 4))?;
+            check(unsafe { spark_pack(x.0, y.0, tmp.0, rows as i32, k as i32) })?;
+            Ok(y)
+        };
+        weights.push(matrix("fc.weight", 2048, 8192)?);
+        weights.push(f.get("hidden_norm.weight", &[2048])?);
+        weights.push(f.get("norm.weight", &[2048])?);
+        weights.push(matrix("lm_head.weight", 32000, 2048)?);
+        weights.push(f.get("markov_head.markov_w1.weight", &[128000, 256])?);
+        let bias = f.get("markov_head.markov_w2.weight", &[32000, 256])?;
+        let packed = Buf::new(32000 * 260)?;
+        check(unsafe { pack_bias(bias.0, packed.0) })?;
+        weights.push(packed);
+        weights.push(f.get("confidence_head.proj.weight", &[1, 2304])?);
+        weights.push(f.get("confidence_head.proj.bias", &[1])?);
+        let map = f.typed("d2t", &[32000], "I64", 8)?;
+        for (i, x) in map.chunks_exact(8).enumerate() {
+            if !(0..128000).contains(&i64::from_le_bytes(x.try_into()?).saturating_add(i as i64)) {
+                return Err("invalid DSpark vocabulary map".into());
+            }
+        }
+        weights.push(Buf::load(map)?);
+        for i in 0..4 {
+            for (name, k) in [
+                ("input_layernorm", 2048),
+                ("post_attention_layernorm", 2048),
+                ("self_attn.q_norm", 128),
+                ("self_attn.k_norm", 128),
+            ] {
+                weights.push(f.get(&format!("layers.{i}.{name}.weight"), &[k])?);
+            }
+            for (name, rows, k) in [
+                ("self_attn.q_proj", 2048, 2048),
+                ("self_attn.k_proj", 512, 2048),
+                ("self_attn.v_proj", 512, 2048),
+                ("self_attn.o_proj", 2048, 2048),
+                ("mlp.gate_proj", 6144, 2048),
+                ("mlp.up_proj", 6144, 2048),
+                ("mlp.down_proj", 2048, 6144),
+            ] {
+                weights.push(matrix(&format!("layers.{i}.{name}.weight"), rows, k)?);
+            }
+        }
+        eprintln!("DSpark enabled: {}", path.display());
+        Ok(Self {
+            ptr: weights.iter().map(|x| x.0).collect(),
+            _weights: weights,
+            work: Buf::new(unsafe { spark_bytes() })?,
+            ids: Buf::new(44)?,
+            taps: Buf::new(4 * CHUNK * 4096)?,
+            scores: Buf::new(8 * 128000 * 4)?,
+        })
+    }
+    pub(super) unsafe fn tap(&self, index: usize, x: P, n: usize) -> Result<()> {
+        if let Some(j) = [2, 10, 18, 22].iter().position(|&i| i == index) {
+            check(copy_state(
+                self.taps.0.byte_add(j * CHUNK * 4096),
+                x,
+                n * 4096,
+            ))?
+        }
+        Ok(())
+    }
+    unsafe fn run(&self, e: &Engine, s: &State, offset: usize, n: usize, only: bool) -> Result<()> {
+        let kv: [P; 4] = std::array::from_fn(|i| s.kv[i].0);
+        check(spark_run(
+            self.ptr.as_ptr(),
+            self.work.0,
+            e.vocab.0,
+            self.taps.0,
+            self.ids.0,
+            offset as i32,
+            n as i32,
+            only as i32,
+            kv.as_ptr(),
+            s.cap as i32,
+        ))
+    }
+    pub(super) unsafe fn prefill(
+        &self,
+        e: &Engine,
+        s: &State,
+        start: usize,
+        n: usize,
+    ) -> Result<()> {
+        for off in (0..n).step_by(128) {
+            let pos = (start + off) as i32;
+            check(upload(self.ids.0, (&pos as *const i32).cast(), 4))?;
+            self.run(e, s, off, (n - off).min(128), true)?;
+        }
+        Ok(())
+    }
+}
+impl State {
+    pub(super) fn new(e: &Engine, d: &DSpark) -> Result<Self> {
+        let mut cap = e.cache.capacity + 8;
+        if e.cache.lazy {
+            cap = cap.next_multiple_of(PAGE_ROWS)
+        }
+        let kv = (0..4)
+            .map(|_| {
+                if e.cache.lazy {
+                    Buf::virtual_kv(cap * 2048)
+                } else {
+                    Buf::new(cap * 2048)
+                }
+            })
+            .collect::<Result<_>>()?;
+        let mut s = Self {
+            verify: vec![],
+            draft: vec![],
+            kv,
+            cap,
+        };
+        unsafe {
+            for n in 2..=8 {
+                s.verify.push(Graph::capture(|| {
+                    embed(e.vocab.0, e.ids.0, e.decode.x.0, n);
+                    e.layers_forward(&e.decode, n, Output::Verify)
+                })?);
+            }
+            for n in 1..=8 {
+                let graph = Graph::capture(|| d.run(e, &s, 0, n, false))?;
+                s.draft.push(graph)
+            }
+        }
+        Ok(s)
+    }
+    pub(super) fn resize(&mut self, rows: usize) -> Result<()> {
+        for b in &mut self.kv {
+            b.resize_kv(rows)?
+        }
+        Ok(())
+    }
+}
+impl Engine {
+    pub(super) fn speculate(
+        &mut self,
+        start: usize,
+        tail: usize,
+        last_chunk: usize,
+        limit: usize,
+        mut emit: impl FnMut(u32) -> Result<bool>,
+    ) -> Result<()> {
+        let d = self.draft.as_ref().unwrap();
+        let mut anchor = self.token()?;
+        if anchor == audio::EOS || !emit(anchor)? {
+            return Ok(());
+        }
+        let mut left = limit - 1;
+        let mut pos = start;
+        let mut last = tail;
+        while left > 0 {
+            let s = self.cache.draft.as_mut().unwrap();
+            let max = left.min(8);
+            if self.cache.lazy {
+                for b in &mut self.cache.states {
+                    b.resize_kv(pos + max)?
+                }
+                s.resize(pos + 8)?;
+            }
+            unsafe {
+                if left == 1 {
+                    check(upload(self.ids.0, (&anchor as *const u32).cast(), 4))?;
+                    self.forward(&self.decode, 1, true)?;
+                    let id = self.token()?;
+                    if id != audio::EOS {
+                        emit(id)?;
+                    }
+                    break;
+                }
+                // Context start, anchor position, anchor ID, seven proposals, chosen width.
+                let mut ids = [0u32; 11];
+                ids[0] = (pos - last) as u32;
+                ids[1] = pos as u32;
+                ids[2] = anchor;
+                check(upload(d.ids.0, ids.as_ptr().cast(), 12))?;
+                let s = self.cache.draft.as_ref().unwrap();
+                if pos == start {
+                    d.run(self, s, last_chunk - tail, tail, false)?
+                } else {
+                    check(replay(s.draft[last - 1].0))?
+                }
+                check(download(ids.as_mut_ptr().cast(), d.ids.0, 44))?;
+                let n = (ids[10] as usize).min(max);
+                check(copy_state(self.ids.0, d.ids.0.byte_add(8), 4 * n))?;
+                check(replay(s.verify[n - 2].0))?;
+                let mut out = [0u32; 8];
+                check(download(out.as_mut_ptr().cast(), self.ids.0, n * 4))?;
+                last = 1;
+                while last < n && ids[2 + last] == out[last - 1] {
+                    last += 1
+                }
+                for &id in &out[..last] {
+                    if id == audio::EOS || !emit(id)? {
+                        return Ok(());
+                    }
+                }
+                pos += last;
+                left -= last;
+                anchor = out[last - 1];
+                if last < n {
+                    // Rejected KV rows are overwritten. Restore the seven live convolution rows.
+                    for (l, b) in self.layers.iter().zip(&self.cache.states) {
+                        if matches!(l.op, Op::Conv { .. }) {
+                            check(copy_state(b.0, b.0.byte_add((7 + last) * 4096), 7 * 4096))?
+                        }
+                    }
+                    let p = pos as i32;
+                    check(upload(self.pos.0, (&p as *const i32).cast(), 4))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

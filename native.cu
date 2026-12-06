@@ -1,5 +1,6 @@
 // LFM3-1.7B QAD. Rust owns weights, buffers, graph lifetime and scheduling.
 #include <cstdio>
+#include <cuda_fp8.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -267,6 +268,10 @@ __global__ void rank_rows(const U *w, const float *scale, const B *x,
 // Each group contributes its best 128. No global winner can be discarded.
 __global__ void select_rows(const float *score, const int *in, int *out,
                             int n) {
+  score += blockIdx.y * 128000;
+  if (in)
+    in += blockIdx.y * 32000;
+  out += blockIdx.y * 32000;
   using Sort = cub::BlockRadixSort<float, 128, 8, int>;
   __shared__ typename Sort::TempStorage temp;
   float keys[8];
@@ -280,6 +285,9 @@ __global__ void select_rows(const float *score, const int *in, int *out,
   out[blockIdx.x * 128 + threadIdx.x] = ids[0];
 }
 __global__ void rescore(const U *w, const B *x, const int *ids, float *out) {
+  ids += blockIdx.y * 32000;
+  x += blockIdx.y * 2048;
+  out += blockIdx.y * 128000;
   int r = blockIdx.x;
   // Load each selected row once before unpacking its Q6 blocks.
   __shared__ uint4 row[105];
@@ -599,8 +607,56 @@ prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
   }
   return choice ? &*choice : nullptr;
 }
+#include "verify.cuh"
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
-                      int rows) {
+                      int rows, bool verifying) {
+  if (verifying) {
+    switch (n) {
+    case 2:
+      if (k == 2048)
+        launchq<2, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<2, 7680>(w, x, y, rows, scratch);
+      break;
+    case 3:
+      if (k == 2048)
+        launchq<3, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<3, 7680>(w, x, y, rows, scratch);
+      break;
+    case 4:
+      if (k == 2048)
+        launchq<4, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<4, 7680>(w, x, y, rows, scratch);
+      break;
+    case 5:
+      if (k == 2048)
+        launchq<5, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<5, 7680>(w, x, y, rows, scratch);
+      break;
+    case 6:
+      if (k == 2048)
+        launchq<6, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<6, 7680>(w, x, y, rows, scratch);
+      break;
+    case 7:
+      if (k == 2048)
+        launchq<7, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<7, 7680>(w, x, y, rows, scratch);
+      break;
+    case 8:
+      if (k == 2048)
+        launchq<8, 2048>(w, x, y, rows, scratch);
+      else
+        launchq<8, 7680>(w, x, y, rows, scratch);
+      break;
+    }
+    return cudaPeekAtLastError();
+  }
   if (n == 1) {
     int threads =
         k == 7680 ? down_threads : (rows == 7680 ? gate_threads : 128);
@@ -656,7 +712,8 @@ extern "C" void silu(B *g, const B *u, int elements) {
 }
 // Only the first tile reads the previous chunk. It also owns the state
 // update, so later tiles can run independently using six rows of overlap.
-__global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
+__global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
+                            int verify) {
   int j = blockIdx.x * 128 + threadIdx.x, start = blockIdx.y * 16;
   B h[7], f[7];
   for (int i = 0; i < 7; i++) {
@@ -668,14 +725,19 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
     }
     f[i] = B(w[j * 7 + i]);
   }
+  if (verify)
+    for (int i = 0; i < 7; i++)
+      state[(7 + i) * 2048 + j] = h[i];
   for (int t = start; t < min(start + 16, n); t++) {
     const B *p = x + t * 6144 + j;
     for (int i = 0; i < 6; i++)
       h[i] = h[i + 1];
     h[6] = p[0] * p[4096];
+    if (verify)
+      state[(14 + t) * 2048 + j] = h[6];
     float a = 0;
     for (int i = 0; i < 7; i++)
-      a += n == 1 ? float(h[i] * f[i]) : float(h[i]) * float(f[i]);
+      a += (n == 1 || verify) ? float(h[i] * f[i]) : float(h[i]) * float(f[i]);
     y[t * 2048 + j] = p[2048] * B(a);
   }
   if (!start)
@@ -687,9 +749,11 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n) {
       state[i * 2048 + j] = h[i];
     }
 }
-extern "C" void conv(const B *x, const float *w, B *state, B *y, int n) {
-  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(x, w, state, y, n);
+extern "C" void conv(const B *x, const float *w, B *state, B *y, int n, bool verifying) {
+  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(x, w, state, y, n,
+                                                           verifying);
 }
+
 __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
                        const float *kw, B *kv, const int *pos, int cap,
                        bool local) {
@@ -719,7 +783,9 @@ template <int heads>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
   int h = (blockIdx.x * 4 + threadIdx.x / 32) * heads, l = threadIdx.x % 32,
-      p = *pos;
+      p = *pos + blockIdx.z;
+  q += blockIdx.z * 2048;
+  parts += blockIdx.z * 16 * splits * 130;
   float x[heads][4], a[heads][4] = {}, m[heads], z[heads] = {};
   for (int t = 0; t < heads; t++) {
     m[t] = -INFINITY;
@@ -762,6 +828,9 @@ __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
   // Compute each partition weight once and reuse it for all 128 channels.
   __shared__ float weights[256], peak[256];
   int h = blockIdx.x, j = threadIdx.x;
+  parts += blockIdx.y * 16 * splits * 130;
+  gate += blockIdx.y * 16;
+  y += blockIdx.y * 2048;
   const float *base = parts + h * splits * 130;
   float m = j < splits ? base[j * 130 + 128] : -INFINITY;
   peak[j] = m;
@@ -785,21 +854,21 @@ __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
 extern "C" void attention(B *q, const B *k, const B *v, const B *g,
                           const float *qw, const float *kw, B *kv, B *y,
                           float *parts, const int *pos, int cap, int local,
-                          int n) {
+                          int n, bool verifying) {
   rotary<<<dim3(20, n), 64, 0, stream>>>(q, k, v, qw, kw, kv, pos, cap, local);
-  if (n > 1) {
+  if (n > 1 && !verifying) {
     text_flash<<<dim3((n + 63) / 64, 16), 128, 0, stream>>>(q, kv, g, pos,
                                                             local, y, n, cap);
     return;
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
   if (!local && cap >= 4096)
-    attend<4><<<dim3(1, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
+    attend<4><<<dim3(1, splits, n), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    false, splits);
   else
-    attend<1><<<dim3(4, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
+    attend<1><<<dim3(4, splits, n), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    local, splits);
-  merge<<<16, 256, 0, stream>>>(parts, g, y, splits);
+  merge<<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits);
 }
 
 // Only the bridge uses a difference as input.
@@ -1277,3 +1346,5 @@ extern "C" void enc_attention(B *q,B *k,B *v,const B *qw,const B *kw,B *out,int 
   keep_rows<<<2,256,0,stream>>>(k,384,31,n);
   keep_rows<<<2,256,0,stream>>>(v,384,31,n);
 }
+
+#include "draft.cuh"
