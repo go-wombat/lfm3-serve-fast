@@ -1,10 +1,10 @@
 mod signal;
 use crate::{
-    gpu::{audio_memory, AudioRows, Depth, Engine, SpeechSampler},
+    gpu::{AudioRows, Codec, Depth, Engine, SpeechSampler},
     Result,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use ort::{session::Session, value::Tensor};
+use ort::session::Session;
 use serde_json::Value;
 use std::path::Path;
 
@@ -16,11 +16,10 @@ const SPEECH: u32 = 125012;
 const MIXED: u32 = 125015;
 const TEXT_END: u32 = 125014;
 const EOS: u32 = 124900;
-type Codes = [i64; 12];
 pub struct Audio {
     encoder: Session,
     depth: Depth,
-    codec: Session,
+    codec: Codec,
 }
 pub struct Input {
     pub rows: Vec<AudioRows>,
@@ -41,25 +40,22 @@ pub fn encode(pcm: &[i16], wav: bool) -> Result<String> {
 impl Audio {
     pub fn load(root: &Path) -> Result<Self> {
         ort::init_from(std::env::current_exe()?.with_file_name("libonnxruntime.so"))?.commit();
-        let open = |name: &str| -> Result<Session> {
-            let builder = Session::builder()?;
-            #[cfg(target_arch = "x86_64")]
-            let mut builder = builder
-                .with_execution_providers([ort::ep::CUDA::default()
-                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-                    .build()
-                    .error_on_failure()])
-                .map_err(|e| e.to_string())?
-                .with_intra_threads(1)
-                .map_err(|e| e.to_string())?;
-            #[cfg(target_arch = "aarch64")]
-            let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
-            Ok(builder.commit_from_file(root.join("onnx").join(format!("{name}.onnx")))?)
-        };
+        let builder = Session::builder()?;
+        #[cfg(target_arch = "x86_64")]
+        let mut builder = builder
+            .with_execution_providers([ort::ep::CUDA::default()
+                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                .build()
+                .error_on_failure()])
+            .map_err(|e| e.to_string())?
+            .with_intra_threads(1)
+            .map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "aarch64")]
+        let mut builder = builder.with_intra_threads(4).map_err(|e| e.to_string())?;
         Ok(Self {
-            encoder: open("audio_encoder")?,
+            encoder: builder.commit_from_file(root.join("onnx/audio_encoder.onnx"))?,
             depth: Depth::load(root)?,
-            codec: open("codec_decoder")?,
+            codec: Codec::load(root)?,
         })
     }
     fn features(&mut self, samples: &[f32]) -> Result<Vec<AudioRows>> {
@@ -126,27 +122,6 @@ impl Audio {
         }
         Ok(Input { rows, speech })
     }
-    fn pcm(&mut self, frames: &[Codes], sent: &mut usize, finish: bool) -> Result<Vec<i16>> {
-        if frames.is_empty() {
-            return Ok(vec![]);
-        }
-        // Keep causal codec history and hold back the unfinished overlap-add tail.
-        let start = (*sent / 1920).saturating_sub(64);
-        let frames = &frames[start..];
-        let codes: Vec<_> = (0..12)
-            .flat_map(|b| frames.iter().map(move |f| f[b]))
-            .collect();
-        let mut binding = self.codec.create_binding()?;
-        binding.bind_input(
-            self.codec.inputs()[0].name(),
-            &Tensor::from_array(([1, 12, frames.len()], codes))?,
-        )?;
-        binding.bind_output_to_device(self.codec.outputs()[0].name(), &audio_memory()?)?;
-        let out = self.codec.run_binding(&binding)?;
-        let result = crate::gpu::synth_audio(&out[0], *sent - start * 1920, finish)?;
-        *sent += result.len();
-        Ok(result)
-    }
     pub fn generate(
         &mut self,
         gpu: &mut Engine,
@@ -172,22 +147,30 @@ impl Audio {
         let mut mixed = marker == MIXED;
         let mut speaking = marker == SPEECH;
         let mut slots = 6;
-        let mut frames = vec![];
+        let mut pending = Vec::with_capacity(8);
+        let mut frames = 0;
+        let mut codec = None;
         let mut sampler = SpeechSampler::new()?;
-        let mut sent = 0;
+
         let mut count = 0;
         while count < limit {
             let mut speech_codes = None;
             let alternate = mixed;
             if speaking {
-                let codes = self.depth.frame(gpu, &mut sampler, frames.len())?;
+                let codes = self.depth.frame(gpu, &mut sampler, frames)?;
                 if codes[0] == 2016 {
                     mixed = false;
                     speaking = false;
                 } else {
-                    frames.push(codes);
-                    if frames.len() == 2 || frames.len() % 8 == 0 {
-                        emit(Event::Pcm(&self.pcm(&frames, &mut sent, false)?))?;
+                    pending.push(codes);
+                    frames += 1;
+                    let state = match &mut codec {
+                        Some(state) => state,
+                        slot @ None => slot.insert(self.codec.stream()?),
+                    };
+                    if frames == 2 || frames % 8 == 0 {
+                        emit(Event::Pcm(&self.codec.pcm(state, &pending, false)?))?;
+                        pending.clear();
                     }
                 }
                 speech_codes = Some(codes);
@@ -226,8 +209,8 @@ impl Audio {
                 }
             }
         }
-        if !frames.is_empty() {
-            emit(Event::Pcm(&self.pcm(&frames, &mut sent, true)?))?;
+        if let Some(mut state) = codec {
+            emit(Event::Pcm(&self.codec.pcm(&mut state, &pending, true)?))?;
         }
         Ok(count)
     }

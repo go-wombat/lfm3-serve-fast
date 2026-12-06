@@ -1,4 +1,8 @@
 mod adapter;
+mod codec;
+mod weights;
+pub use codec::Codec;
+use weights::Weights;
 mod depth;
 use super::{gguf::FileMap, Result};
 pub use depth::Depth;
@@ -25,16 +29,7 @@ extern "C" {
     #[cfg(target_arch = "aarch64")]
     fn download(src: P, dst: P, bytes: usize) -> i32;
     fn mel_gpu(samples: P, count: i32, frames: i32, x: P, bins: P, out: P) -> i32;
-    fn synth_gpu(
-        features: *const c_void,
-        frames: i32,
-        bins: P,
-        x: P,
-        start: i32,
-        n: i32,
-        pcm: P,
-        host: *mut i16,
-    ) -> i32;
+    fn audio_mm(w: P, x: P, y: P, rows: i32, k: i32, n: i32) -> i32;
     fn sample_speech(
         logits: *const c_void,
         last: P,
@@ -677,7 +672,7 @@ impl Engine {
     }
 }
 
-pub fn audio_memory() -> Result<ort::memory::MemoryInfo> {
+fn audio_memory() -> Result<ort::memory::MemoryInfo> {
     use ort::memory::*;
     #[cfg(target_arch = "x86_64")]
     let device = AllocationDevice::CUDA;
@@ -865,45 +860,4 @@ pub fn encode_audio(
         check(unsafe { upload(buf.0, rows.as_ptr().cast(), rows.len() * 2) })?;
     }
     Ok(AudioRows { buf, start: 0, end })
-}
-
-pub fn synth_audio(
-    features: &ort::value::DynValue,
-    start: usize,
-    finish: bool,
-) -> Result<Vec<i16>> {
-    let values = features.downcast_ref::<ort::value::TensorValueType<f32>>()?;
-    let frames = values.shape().num_elements() / 1282;
-    let end = frames * 320 - if finish { 0 } else { 480 };
-    if end <= start {
-        return Ok(vec![]);
-    }
-    let n = end - start;
-    #[cfg(target_arch = "x86_64")]
-    let ptr = values.data_ptr();
-    #[cfg(target_arch = "aarch64")]
-    let copy = {
-        let b = Buf::new(frames * 1282 * 4)?;
-        check(unsafe { upload(b.0, values.data_ptr(), frames * 1282 * 4) })?;
-        b
-    };
-    #[cfg(target_arch = "aarch64")]
-    let ptr = copy.0;
-    let bins = Buf::new(frames * 641 * 8)?;
-    let time = Buf::new(frames * 1280 * 4)?;
-    let pcm = Buf::new(n * 2)?;
-    let mut out = vec![0i16; n];
-    check(unsafe {
-        synth_gpu(
-            ptr,
-            frames as i32,
-            bins.0,
-            time.0,
-            start as i32,
-            n as i32,
-            pcm.0,
-            out.as_mut_ptr(),
-        )
-    })?;
-    Ok(out)
 }

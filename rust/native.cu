@@ -848,7 +848,7 @@ extern "C" int sample_speech(const float *logits, int *last, int frame,
   return cudaStreamSynchronize(stream);
 }
 // LFM3-Audio depth decoder. Each row is one codebook of the same frame.
-extern "C" int depth_mm(const B *w, const B *x, B *y, int rows, int k, int n) {
+extern "C" int audio_mm(const B *w, const B *x, B *y, int rows, int k, int n) {
   cublasLtMatrixLayoutOpaque_t a, b, c;
   if (cublasLtMatrixLayoutInit(&a, CUDA_R_16BF, k, rows, k) ||
       cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, n, k) ||
@@ -954,7 +954,94 @@ __global__ void mel_power(const float2 *bins, float *out) {
   }
   out[b * gridDim.x + t] = (log10f(fmaxf(sum, 1e-12f)) + 4) * .25f;
 }
-__global__ void polar_bins(const float *x, float2 *bins) {
+// LiquidCodec expands one frame into six spectral rows.
+__global__ void unpack_fsq(const long long *codes, B *out) {
+  int i = threadIdx.x, d = i % 4;
+  const int base[] = {1,8,56,336}, levels[] = {8,7,6,6};
+  int x = codes[blockIdx.x*12+i/4] / base[d] % levels[d], half = levels[d]/2;
+  out[blockIdx.x*48+i] = B(float(x-half)/half);
+}
+__global__ void biased_linear(const B *x,const B *w,const B *bias,B *out,int k,int repeat) {
+  int row = blockIdx.x, t = blockIdx.y;
+  float v = 0;
+  for (int i=threadIdx.x;i<k;i+=32) v += float(x[t*k+i])*float(w[row*k+i]);
+  v = warp_sum(v);
+  if (!threadIdx.x)
+    for (int j=0;j<repeat;j++) out[(t*repeat+j)*gridDim.x+row] = B(v+float(bias[row]));
+}
+extern "C" void codec_input(const long long *codes,B *a,B *b,B *x,const B *w,const B *bias,
+                            const B *p,const B *pb,int n) {
+  unpack_fsq<<<n,48,0,stream>>>(codes,a);
+  biased_linear<<<dim3(256,n),32,0,stream>>>(a,w,bias,b,48,1);
+  biased_linear<<<dim3(512,n),32,0,stream>>>(b,p,pb,x,256,6);
+}
+__global__ void codec_rms(const B *x,const B *w,B *y,bool add) {
+  int j=threadIdx.x, i=blockIdx.x*512+j;
+  float a=x[i], b=x[i+256], inv=rsqrtf(sum(a*a+b*b)/512+1e-5f);
+  B u=B(a*inv)*w[j], v=B(b*inv)*w[j+256];
+  y[i]=add ? y[i]+u : u;
+  y[i+256]=add ? y[i+256]+v : v;
+}
+extern "C" void codec_norm(const B *x,const B *w,B *y,int add,int n) {
+  codec_rms<<<n,256,0,stream>>>(x,w,y,add);
+}
+extern "C" void codec_silu(B *g,const B *u,int n) {
+  silu_kernel<<<9*n,256,0,stream>>>(g,u);
+}
+// Keep the last rows in front of the next chunk. Copy forwards for overlapping ranges.
+__global__ void keep_rows(B *x,int width,int history,int n) {
+  int j=threadIdx.x+blockIdx.x*256;
+  if (j<width) for(int t=0;t<history;t++) x[t*width+j]=x[(n+t)*width+j];
+}
+__global__ void codec_conv_kernel(const B *p,const B *w,B *out) {
+  int t=blockIdx.x,j=threadIdx.x;
+  float v=0;
+  for(int k=0;k<7;k++){
+    const B *r=p+(t+k)*1536+j;
+    v+=float(r[0]*r[1024])*float(w[j*7+k]);
+  }
+  out[t*512+j]=B(v)*p[(t+6)*1536+512+j];
+}
+extern "C" void codec_conv(B *p,const B *w,B *out,int n) {
+  codec_conv_kernel<<<n,512,0,stream>>>(p,w,out);
+  keep_rows<<<6,256,0,stream>>>(p,1536,6,n);
+}
+__global__ void codec_rope(B *x,const B *w,int heads,int pos) {
+  int j=threadIdx.x,i=blockIdx.x*64+j;
+  float a=x[i],b=x[i+32],inv=rsqrtf(warp_sum(a*a+b*b)/64+1e-5f);
+  a=float(B(a*inv)*w[j]); b=float(B(b*inv)*w[j+32]);
+  float s,c;
+  sincosf((pos+blockIdx.x/heads)*powf(1e6f,-j/32.f),&s,&c);
+  x[i]=B(a*c-b*s); x[i+32]=B(b*c+a*s);
+}
+__global__ void codec_attend(const B *q,const B *k,const B *v,const B *gate,B *out,int pos) {
+  int h=blockIdx.x,t=h/8,j=threadIdx.x,i=h*64+j,key=(h%8/4)*64+j;
+  int count=min(30,pos+t+1);
+  float score[30],hi=-INFINITY,den=0,a=0,b=0;
+  for(int d=0;d<count;d++){
+    int p=(29+t-d)*128+key;
+    float z=float(q[i])*float(k[p])+float(q[i+32])*float(k[p+32]);
+    score[d]=warp_sum(z)*.125f;
+    hi=fmaxf(hi,score[d]);
+  }
+  for(int d=0;d<count;d++) den+=(score[d]=expf(score[d]-hi));
+  for(int d=0;d<count;d++){
+    int p=(29+t-d)*128+key;
+    float prob=float(B(score[d]/den));
+    a+=prob*float(v[p]); b+=prob*float(v[p+32]);
+  }
+  B g=B(1.f/(1.f+expf(-float(gate[h]))));
+  out[i]=B(a)*g; out[i+32]=B(b)*g;
+}
+extern "C" void codec_attention(B *q,B *k,B *v,const B *gate,const B *qw,const B *kw,B *out,int pos,int n) {
+  codec_rope<<<8*n,32,0,stream>>>(q,qw,8,pos);
+  codec_rope<<<2*n,32,0,stream>>>(k+29*128,kw,2,pos);
+  codec_attend<<<8*n,32,0,stream>>>(q,k,v,gate,out,pos);
+  keep_rows<<<1,256,0,stream>>>(k,128,29,n);
+  keep_rows<<<1,256,0,stream>>>(v,128,29,n);
+}
+
+__global__ void polar_bins(const B *x, float2 *bins) {
   int t = blockIdx.x, i = threadIdx.x;
   x += 1282 * t;
   float s, c;
@@ -962,10 +1049,10 @@ __global__ void polar_bins(const float *x, float2 *bins) {
   float a = expf(x[i]);
   bins[t*641+i] = make_float2(a*c, i == 0 || i == 640 ? 0.f : a*s);
 }
-__global__ void overlap_pcm(const float *x, int frames, int start, int n, short *out) {
+__global__ void overlap_pcm(const float *x, int frames, int offset, int n, short *out) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= n) return;
-  int i = start + j + 480;
+  int i = j + offset;
   float sum = 0, norm = 0;
   for (int t = max(0,i/320-3); t <= min(frames-1,i/320); ++t) {
     int k = i - t*320;
@@ -975,7 +1062,7 @@ __global__ void overlap_pcm(const float *x, int frames, int start, int n, short 
   }
   out[j] = short(fminf(32767.f, fmaxf(-32768.f, roundf(sum * 25.6f / norm))));
 }
-// Only the most recent batch size is needed once the codec window is full.
+// Reuse the FFT plan across equal-sized chunks.
 struct AudioFFT {
   cufftHandle plan = 0;
   int batch = 0;
@@ -999,13 +1086,17 @@ extern "C" int mel_gpu(const float *samples, int count, int frames, float *x,
   mel_power<<<frames,128,0,stream>>>(bins,out);
   return cudaStreamSynchronize(stream);
 }
-extern "C" int synth_gpu(const float *features, int frames, float2 *bins,
-                         float *x, int start, int n, short *pcm, short *host) {
+extern "C" int synth_gpu(const B *hidden,const B *w,const B *bias,B *features,int frames,
+                         float2 *bins,float *x,int history,int n,short *pcm,short *host) {
   static thread_local AudioFFT fft;
-  if (!fft.prepare(1280,CUFFT_C2R,frames)) return -1;
-  polar_bins<<<frames,641,0,stream>>>(features,bins);
-  if (cufftExecC2R(fft.plan,bins,x)) return -1;
-  overlap_pcm<<<(n+255)/256,256,0,stream>>>(x,frames,start,n,pcm);
+  if (frames) {
+    if (!fft.prepare(1280,CUFFT_C2R,frames)) return -1;
+    biased_linear<<<dim3(1282,frames),32,0,stream>>>(hidden,w,bias,features,512,1);
+    polar_bins<<<frames,641,0,stream>>>(features,bins);
+    if (cufftExecC2R(fft.plan,bins,x+history*1280)) return -1;
+  }
+  overlap_pcm<<<(n+255)/256,256,0,stream>>>(x,frames+history,history ? 960 : 480,n,pcm);
+  if (frames) CHECK(cudaMemcpyAsync(x,x+(frames+history-3)*1280,3*1280*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   CHECK(cudaMemcpyAsync(host,pcm,n*sizeof(short),cudaMemcpyDeviceToHost,stream));
   return cudaStreamSynchronize(stream);
 }
