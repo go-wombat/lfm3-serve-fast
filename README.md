@@ -6,7 +6,7 @@ A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingfa
 
 128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
-**Around 6× faster than Transformers. [Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
+**Up to 21.7× faster than Transformers. [Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
 
 ## Speed
 
@@ -33,17 +33,13 @@ LFM3-1.7B, how many times faster than llama.cpp on the same card, with the same 
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Writing | **1.3×**<br><sub>486 → 611 tok/s</sub> | **1.7×**<br><sub>264 → 446 tok/s</sub> | **1.4×**<br><sub>159 → 224 tok/s</sub> | **1.6×**<br><sub>598 → 983 tok/s</sub> | **1.4×**<br><sub>339 → 463 tok/s</sub> | **1.3×**<br><sub>268 → 360 tok/s</sub> |
 | Writing with DSpark | **2.0×**<br><sub>486 → 951 tok/s</sub> | — | **2.6×**<br><sub>159 → 419 tok/s</sub> | **2.2×**<br><sub>598 → 1,332 tok/s</sub> | **2.4×**<br><sub>339 → 799 tok/s</sub> | — |
-| Reading 1,500 words | **3.4×**<br><sub>112 → 33 ms</sub> | **14.6×**<br><sub>862 → 59 ms</sub> | **1.3×**<br><sub>199 → 150 ms</sub> | **1.3×**<br><sub>58 → 45 ms</sub> | **1.3×**<br><sub>113 → 86 ms</sub> | **2.0×**<br><sub>229 → 117 ms</sub> |
 | Reading 6,200 words | **7.2×**<br><sub>637 → 88 ms</sub> | **17.8×**<br><sub>3,472 → 195 ms</sub> | **1.7×**<br><sub>1,012 → 586 ms</sub> | **1.2×**<br><sub>188 → 157 ms</sub> | **1.5×**<br><sub>470 → 314 ms</sub> | **3.2×**<br><sub>1,263 → 399 ms</sub> |
-
-DSpark needs FP8 Tensor Cores, which the A100 and RTX A5000 lack.
 
 Voltron 1.2 Mini, how many times faster than Transformers BF16 on the same card:
 
 | | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 | RTX A5000 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Writing | **14.8×**<br><sub>38.0 → 562 tok/s</sub> | **16.4×**<br><sub>24.8 → 407 tok/s</sub> | **8.4×**<br><sub>23.8 → 200 tok/s</sub> | **21.7×**<br><sub>38.9 → 846 tok/s</sub> | **13.4×**<br><sub>30.8 → 413 tok/s</sub> | **12.0×**<br><sub>27.6 → 330 tok/s</sub> |
-| Reading 6,200 words | **1.1×**<br><sub>102 → 92 ms</sub> | **1.2×**<br><sub>236 → 205 ms</sub> | **1.5×**<br><sub>919 → 614 ms</sub> | **1.3×**<br><sub>215 → 163 ms</sub> | **1.6×**<br><sub>522 → 330 ms</sub> | **1.4×**<br><sub>570 → 420 ms</sub> |
 
 LFM3-Audio-2B on the same cards, time to first audio over HTTP:
 
@@ -52,8 +48,6 @@ LFM3-Audio-2B on the same cards, time to first audio over HTTP:
 | Text to speech | **16 ms**<br><sub>33.4× real time</sub> | **16 ms**<br><sub>23.4× real time</sub> | **19 ms**<br><sub>12.8× real time</sub> | **11 ms**<br><sub>42.4× real time</sub> | **14 ms**<br><sub>24.6× real time</sub> | **23 ms**<br><sub>19.6× real time</sub> |
 | Speech to speech | **31 ms**<br><sub>28.2× real time</sub> | **36 ms**<br><sub>19.8× real time</sub> | **52 ms**<br><sub>10.4× real time</sub> | **22 ms**<br><sub>36.7× real time</sub> | **32 ms**<br><sub>20.7× real time</sub> | **78 ms**<br><sub>16.0× real time</sub> |
 | Live conversation | **29 ms**<br><sub>26.2× real time</sub> | **39 ms**<br><sub>18.2× real time</sub> | **47 ms**<br><sub>10.5× real time</sub> | **17 ms**<br><sub>35.6× real time</sub> | **26 ms**<br><sub>20.5× real time</sub> | **52 ms**<br><sub>16.0× real time</sub> |
-
-Live conversation counts from the moment you stop speaking.
 
 ## GPU memory
 
@@ -70,12 +64,11 @@ On the same prompts, **LFM3-1.7B + DSpark** ran at **351 tok/s in 1,856 MiB**. T
 
 ## Supported hardware
 
-| Hardware | Support | DSpark |
-| --- | :---: | :---: |
-| NVIDIA GeForce RTX 30 series, RTX A5000 and A100 | ✅ | |
-| NVIDIA GeForce RTX 40 series and L4 | ✅ | ✅ |
-| NVIDIA H100 | ✅ | ✅ |
-| NVIDIA GeForce RTX 50 series, RTX PRO 2000 and RTX PRO 4000 | ✅ | ✅ |
+| Hardware | Support |
+| --- | :---: |
+| NVIDIA GeForce RTX 30 / 40 / 50 series | ✅ |
+| NVIDIA RTX workstation GPUs, Ampere and newer | ✅ |
+| NVIDIA data center GPUs, including L4, A100 and H100 | ✅ |
 
 Linux, Docker with NVIDIA GPU support and an Ampere or newer GPU. The desktop image uses CUDA 13. DSpark needs FP8 Tensor Cores (SM 8.9 or newer).
 
