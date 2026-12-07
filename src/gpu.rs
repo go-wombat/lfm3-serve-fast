@@ -1,5 +1,6 @@
 mod adapter;
 mod dspark;
+mod voltron;
 use dspark::DSpark;
 mod codec;
 mod encoder;
@@ -337,6 +338,8 @@ pub struct Engine {
     cache: Cache,
     layers: Vec<Rc<Layer>>,
     vocab: Buf,
+    output: Option<Buf>,
+    voltron: Option<voltron::Voltron>,
     codes: Buf,
     scale: Buf,
     last: Buf,
@@ -346,6 +349,9 @@ pub struct Engine {
     scores: Buf,
 }
 impl Engine {
+    pub fn is_voltron(&self) -> bool {
+        self.voltron.is_some()
+    }
     pub fn load(path: &Path, looping: Option<LayerLoop>, draft: Option<&Path>) -> Result<Self> {
         check(unsafe { init() })?;
         let f = FileMap::open(path)?;
@@ -365,7 +371,7 @@ impl Engine {
                     .map(|path| adapter::Adapter::load(path, c.passes == 1))
             })
             .transpose()?;
-        if let Some(cfg) = looping.filter(|c| c.passes > 1) {
+        if let Some(cfg) = looping.as_ref().filter(|c| c.passes > 1) {
             // Each visit gets its own cache entry. Only the weights are shared.
             let block = layers[cfg.start..=cfg.end].to_vec();
             layers.splice(
@@ -397,13 +403,28 @@ impl Engine {
         let codes = Buf::new(128000 * 512)?;
         let scale = Buf::new(128000 * 4)?;
         let vocab = Buf::load(f.tensor("token_embd", &[2048, 128000], 14)?)?;
-        check(unsafe { pack_vocabulary(vocab.0, codes.0, scale.0) })?;
+        let output = if f.has("output") {
+            Some(Buf::load(f.tensor("output", &[2048, 128000], 14)?)?)
+        } else {
+            None
+        };
+        let voltron = if f.has("blk.2.ngram.table") {
+            if output.is_none() || looping.is_some() {
+                return Err("Voltron requires its output weights and standard layer order".into());
+            }
+            Some(voltron::Voltron::load(&f)?)
+        } else {
+            None
+        };
+        check(unsafe { pack_vocabulary(output.as_ref().unwrap_or(&vocab).0, codes.0, scale.0) })?;
         Ok(Self {
             draft,
             adapter,
             cache: Cache::default(),
             layers,
             vocab,
+            output,
+            voltron,
             codes,
             scale,
             last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,
@@ -471,12 +492,26 @@ impl Engine {
             .draft
             .iter()
             .flat_map(|d| d.kv[..3].iter().map(|b| (b, true)));
-        for (index, (state, sliding)) in target.chain(draft).enumerate() {
-            let (planes, bytes, start) = if sliding {
-                (2, WINDOW * 1024, (offset - WINDOW) * 1024 % (state.1 / 2))
+        let base = target.chain(draft).map(|(state, sliding)| {
+            if sliding {
+                (
+                    state,
+                    2,
+                    WINDOW * 1024,
+                    (offset - WINDOW) * 1024 % (state.1 / 2),
+                )
             } else {
-                (1, 7 * 4096, 0)
-            };
+                (state, 1, 7 * 4096, 0)
+            }
+        });
+        let extra = self
+            .voltron
+            .iter()
+            .flat_map(|v| v.windows())
+            .map(|(state, rows, width)| {
+                (state, 1, rows * width, (offset - rows) * width % state.1)
+            });
+        for (index, (state, planes, bytes, start)) in base.chain(extra).enumerate() {
             if index == buffers.len() {
                 buffers.push(Buf::new(planes * bytes)?)
             }
@@ -604,7 +639,11 @@ impl Engine {
                 ff.add(a, null_mut(), y, tmp, n);
             }
             // The last convolution reads a trimmed slice at the start of y.
-            if last || (index + 2 == self.layers.len() && n > 7) {
+            if let Some(v) = self.voltron.as_ref().filter(|_| index % 4 == 2) {
+                rms_norm(y, l.post.0, x, n, 1);
+                v.apply(index, work, self.ids.0, self.pos.0, n)?;
+                rms_norm(x, self.layers[index + 1].before.0, y, n, 0);
+            } else if last || (index + 2 == self.layers.len() && n > 7) {
                 rms_norm(y, l.post.0, x, n, 1);
             } else {
                 residual_norm(y, l.post.0, x, self.layers[index + 1].before.0, n);
@@ -616,7 +655,7 @@ impl Engine {
         if verify {
             rms_norm(x, self.last.0, y, n, 0);
             dspark::multihead(
-                self.vocab.0,
+                self.output.as_ref().unwrap_or(&self.vocab).0,
                 self.codes.0,
                 self.scale.0,
                 y,
@@ -640,7 +679,7 @@ impl Engine {
     }
     unsafe fn score(&self, work: &Workspace, n: i32, mask: i32) {
         head(
-            self.vocab.0,
+            self.output.as_ref().unwrap_or(&self.vocab).0,
             self.codes.0,
             self.scale.0,
             work.y.0,

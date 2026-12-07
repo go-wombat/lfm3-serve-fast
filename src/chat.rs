@@ -136,16 +136,18 @@ fn between_frames(
     }
     Ok(())
 }
-fn model(audio: bool) -> (&'static str, usize) {
+fn model(audio: bool, voltron: bool) -> (&'static str, usize) {
     if audio {
         (audio::MODEL, audio::LIMIT)
+    } else if voltron {
+        ("Akahsizrr/voltron-1.2-mini", LIMIT)
     } else {
         (MODEL, LIMIT)
     }
 }
 impl Session<'_> {
     fn prompt(&mut self, mut d: Value) -> Result<Prompt> {
-        let (model, context_size) = model(self.audio.is_some());
+        let (model, context_size) = model(self.audio.is_some(), self.engine.is_voltron());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
             || self.audio.is_none()
@@ -392,46 +394,50 @@ impl Output {
 }
 impl Chat {
     pub fn serve(mut self, addr: &str) -> Result<()> {
-        http::serve(addr, model(self.audio.is_some()), |d, tx, jobs| match d {
-            http::Input::Chat(d) => Session {
-                tok: &self.tok,
-                env: &self.env,
-                engine: &mut self.engine,
-                audio: self.audio.as_mut(),
-                jobs: Some(jobs),
-            }
-            .handle(d, tx),
-            http::Input::Live(rx, voice) => {
-                let stream = Stream::start(tx)?;
-                let mut decoder = DecodeStream::new(Vec::new(), false);
-                let result = self.audio.as_mut().ok_or("audio unavailable")?.live(
-                    &mut self.engine,
-                    &self.tok,
-                    rx,
-                    voice,
-                    |event| {
-                        let delta = match event {
-                            Event::BetweenFrames(a, g) => {
-                                return between_frames(&self.tok, &self.env, Some(jobs), a, g)
-                                    .map(|_| true)
-                            }
-                            Event::Text(t) => match decoder.step(&self.tok, vec![t])? {
-                                Some(s) => json!({"content":s}),
-                                None => return Ok(true),
-                            },
-                            Event::Pcm(p) => json!({"audio":{"data":audio::encode(p,false)?}}),
-                        };
-                        stream
-                            .event(&json!({"choices":[{"index":0,"delta":delta}]}).to_string())
-                            .map(|_| true)
-                    },
-                );
-                if let Err(e) = result {
-                    stream.event(&json!({"error":{"message":e.to_string()}}).to_string())?;
+        http::serve(
+            addr,
+            model(self.audio.is_some(), self.engine.is_voltron()),
+            |d, tx, jobs| match d {
+                http::Input::Chat(d) => Session {
+                    tok: &self.tok,
+                    env: &self.env,
+                    engine: &mut self.engine,
+                    audio: self.audio.as_mut(),
+                    jobs: Some(jobs),
                 }
-                stream.event("[DONE]")
-            }
-        })
+                .handle(d, tx),
+                http::Input::Live(rx, voice) => {
+                    let stream = Stream::start(tx)?;
+                    let mut decoder = DecodeStream::new(Vec::new(), false);
+                    let result = self.audio.as_mut().ok_or("audio unavailable")?.live(
+                        &mut self.engine,
+                        &self.tok,
+                        rx,
+                        voice,
+                        |event| {
+                            let delta = match event {
+                                Event::BetweenFrames(a, g) => {
+                                    return between_frames(&self.tok, &self.env, Some(jobs), a, g)
+                                        .map(|_| true)
+                                }
+                                Event::Text(t) => match decoder.step(&self.tok, vec![t])? {
+                                    Some(s) => json!({"content":s}),
+                                    None => return Ok(true),
+                                },
+                                Event::Pcm(p) => json!({"audio":{"data":audio::encode(p,false)?}}),
+                            };
+                            stream
+                                .event(&json!({"choices":[{"index":0,"delta":delta}]}).to_string())
+                                .map(|_| true)
+                        },
+                    );
+                    if let Err(e) = result {
+                        stream.event(&json!({"error":{"message":e.to_string()}}).to_string())?;
+                    }
+                    stream.event("[DONE]")
+                }
+            },
+        )
     }
 }
 impl Session<'_> {
@@ -461,7 +467,7 @@ impl Session<'_> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let model = model(self.audio.is_some()).0;
+        let model = model(self.audio.is_some(), self.engine.is_voltron()).0;
         let chunk = |choices: Value| json!({"id":id,"created":created,"model":model,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
             if let Some(w) = stream {

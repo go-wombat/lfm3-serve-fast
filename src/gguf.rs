@@ -1,4 +1,3 @@
-// Only the three storage types in LiquidAI's QAD-Q4_0 checkpoint.
 use memmap2::Mmap;
 use std::{
     collections::HashMap,
@@ -94,6 +93,9 @@ impl FileMap {
             entries,
         })
     }
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.contains_key(&format!("{name}.weight"))
+    }
     pub fn tensor(&self, name: &str, shape: &[usize], ty: u32) -> Result<&[u8]> {
         let (dims, t, off) = self
             .entries
@@ -107,6 +109,8 @@ impl FileMap {
             0 => 4 * n,
             2 => 18 * (n / 32),
             14 => 210 * (n / 256),
+            27 => 8 * n,
+            30 => 2 * n,
             _ => unreachable!(),
         };
         let start = self.base.checked_add(*off).ok_or("offset overflow")?;
