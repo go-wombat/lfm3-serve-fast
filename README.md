@@ -115,9 +115,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ### DSpark
 
-DSpark predicts several tokens ahead and verifies them in a single pass. The engine adjusts the draft length as it generates.
-
-On RTX 50 series and RTX PRO Blackwell GPUs, the engine uses native NVFP4 Tensor Cores for the draft model. It packs the weights at startup from the same checkpoint.
+DSpark uses a small draft model to predict several tokens ahead. LFM3 or Voltron checks them in one pass. The engine adjusts the draft length as it generates.
 
 Download the [draft model](https://huggingface.co/rasyosef/LFM3-1.7B-DSpark) and restart with `--dspark`. The API stays the same.
 
@@ -129,6 +127,19 @@ docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
   -v "$PWD/models/lfm3/LFM3-1.7B-QAD-Q4_0.gguf:/models/model.gguf:ro" \
   lfm3-serve-fast --dspark /weights/dspark
 ```
+
+`LFM3_DSPARK_MODE` controls how the engine drafts and verifies tokens.
+
+| Mode | What it does |
+| --- | --- |
+| `auto` | Default. Selects `fast` on supported Blackwell GPUs and `reference` elsewhere. |
+| `fast` | Uses Tensor Cores for verification, tunes draft length for speed and shares KV reads across tokens. |
+| `draft` | Accelerates the draft model while keeping the original target model calculations. |
+| `reference` | Uses the original FP8 draft and verification kernels. |
+
+In `fast` and `draft` modes, the engine packs the same draft checkpoint into NVFP4 on RTX 50 series and RTX PRO Blackwell GPUs. Other supported GPUs use FP8. The main model stays in Q4. Fast verification can change the generated text.
+
+To force fast mode, add `-e LFM3_DSPARK_MODE=fast` before the Docker image name.
 
 ### Audio
 
@@ -214,33 +225,18 @@ Pass one startup flag after the Docker image name. Omit it for standard decoding
 
 | Flag | What it does |
 | --- | --- |
-| `--dspark DIR` | Enable speculative decoding for LFM3-1.7B or Voltron. |
+| `--dspark DIR` | Enable [DSpark](#dspark) for LFM3-1.7B or Voltron. |
 | `--layer-loop START END PASSES [SCALE]` | Repeat a range of layers. Bare `--layer-loop` runs layers 8–11 twice. |
 | `--adapter FILE` | Load a single-pass adapter. |
 | `--loop-adapter FILE` | Load an adapter for two passes through layers 8–11. |
 
 Layer looping and adapters are unavailable on Voltron. Its tables default to GPU memory. Pass `-e VOLTRON_TABLES=ram` to Docker to keep them in system RAM.
 
-### DSpark modes
-
-Set `LFM3_DSPARK_MODE` when starting the server with `--dspark`.
-
-| Mode | What it does |
-| --- | --- |
-| `auto` | Default. Selects `fast` on supported Blackwell GPUs and `reference` elsewhere. |
-| `fast` | Uses Tensor Cores for verification, tunes draft length for speed and shares KV reads across tokens. |
-| `draft` | Accelerates the draft model while keeping the original target model calculations. |
-| `reference` | Uses the original FP8 draft and verification kernels. |
-
-Both `fast` and `draft` use NVFP4 where supported and FP8 elsewhere. The main model stays in Q4. Fast verification can change the generated text.
-
-To force fast mode, add `-e LFM3_DSPARK_MODE=fast` before the Docker image name.
-
 ## How it works
 
 - **Rust + CUDA.** The same engine runs text generation, speech recognition and speech synthesis.
 - **Packed weights.** CUDA kernels read Q4 blocks directly during generation.
-- **DSpark.** A small model predicts several tokens at once. Custom CUDA kernels verify them together and adapt the draft length on the fly.
+- **DSpark.** The engine can generate several tokens per forward pass.
 - **Long context.** Multiple attention heads and speculative tokens share the same KV reads, reducing memory traffic as the conversation grows.
 - **Prefix caching.** Ask another question about the same document and the engine reuses the shared part of the prompt.
 - **Voltron.** The GPU looks up only the rows it needs from each table, even when the tables live in RAM.
