@@ -1,4 +1,4 @@
-# lfm3-serve-fast
+![lfm3-serve-fast · Rust + CUDA · Up to 542 tokens/s · Speech at 14.5× real time](docs/banner.png)
 
 A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B),
 [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) and
@@ -6,7 +6,7 @@ A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingfa
 
 128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
-**Up to 542 tokens/s. Speech at 14.5× real time. [Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
+**[Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
 
 ## Speed
 
