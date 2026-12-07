@@ -6,7 +6,7 @@ A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingfa
 
 128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
-**Up to 27× faster than Transformers. [Voltron at 1,042 tokens/s in 2.7 GiB of VRAM.](#gpu-memory)**
+**Up to 29× faster than Transformers. [Voltron at 1,187 tokens/s in 2.6 GiB of VRAM.](#gpu-memory)**
 
 ## Speed
 
@@ -34,7 +34,7 @@ LFM3-1.7B, how many times faster than llama.cpp on the same card, with the same 
 | | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 | RTX A5000 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Writing | **1.3×**<br><sub>486 → 611 tok/s</sub> | **1.7×**<br><sub>264 → 446 tok/s</sub> | **1.4×**<br><sub>159 → 224 tok/s</sub> | **1.6×**<br><sub>598 → 983 tok/s</sub> | **1.4×**<br><sub>339 → 463 tok/s</sub> | **1.3×**<br><sub>268 → 360 tok/s</sub> |
-| Writing with DSpark | **2.1×**<br><sub>486 → 1,000 tok/s</sub> | — | **3.3×**<br><sub>159 → 520 tok/s</sub> | **2.2×**<br><sub>598 → 1,332 tok/s</sub> | **2.4×**<br><sub>339 → 799 tok/s</sub> | — |
+| Writing with DSpark | **2.1×**<br><sub>486 → 1,000 tok/s</sub> | — | **3.3×**<br><sub>159 → 520 tok/s</sub> | **2.4×**<br><sub>598 → 1,427 tok/s</sub> | **2.4×**<br><sub>339 → 799 tok/s</sub> | — |
 | Reading 6,200 words | **7.2×**<br><sub>637 → 88 ms</sub> | **17.8×**<br><sub>3,472 → 195 ms</sub> | **1.7×**<br><sub>1,012 → 586 ms</sub> | **1.2×**<br><sub>188 → 157 ms</sub> | **1.5×**<br><sub>470 → 314 ms</sub> | **3.2×**<br><sub>1,263 → 399 ms</sub> |
 
 Voltron 1.2 Mini, how many times faster than Transformers BF16 on the same card:
@@ -59,7 +59,7 @@ Voltron adds six lookup tables to LFM3. Set `VOLTRON_TABLES=ram` to free **5.7 G
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Tables on GPU | 8,067 MiB<br><sub>560 tok/s</sub> | 7,969 MiB<br><sub>405 tok/s</sub> | 7,736 MiB<br><sub>197 tok/s</sub> | 8,046 MiB<br><sub>845 tok/s</sub> | 8,097 MiB<br><sub>709 tok/s</sub> | 7,770 MiB<br><sub>417 tok/s</sub> | 7,570 MiB<br><sub>221 tok/s</sub> |
 | Tables in RAM | **2,283 MiB**<br><sub>553 tok/s</sub> | **2,185 MiB**<br><sub>398 tok/s</sub> | **1,952 MiB**<br><sub>195 tok/s</sub> | **2,262 MiB**<br><sub>832 tok/s</sub> | **2,313 MiB**<br><sub>696 tok/s</sub> | **1,986 MiB**<br><sub>410 tok/s</sub> | **1,776 MiB**<br><sub>218 tok/s</sub> |
-| Tables in RAM + DSpark | **2,739 MiB**<br><sub>851 tok/s</sub> | — | **2,442 MiB**<br><sub>396 tok/s</sub> | **2,720 MiB**<br><sub>1,042 tok/s</sub> | **2,643 MiB**<br><sub>1,036 tok/s</sub> | **2,444 MiB**<br><sub>619 tok/s</sub> | **2,086 MiB**<br><sub>404 tok/s</sub> |
+| Tables in RAM + DSpark | **2,739 MiB**<br><sub>851 tok/s</sub> | — | **2,442 MiB**<br><sub>396 tok/s</sub> | **2,592 MiB**<br><sub>1,187 tok/s</sub> | **2,643 MiB**<br><sub>1,036 tok/s</sub> | **2,444 MiB**<br><sub>619 tok/s</sub> | **2,086 MiB**<br><sub>404 tok/s</sub> |
 
 Moving the tables to RAM gave identical answers on all 24 prompts. The tables stay in BF16 in both modes.
 
@@ -70,7 +70,7 @@ Voltron with its tables in RAM, how many times faster than Transformers with its
 | | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Writing | **15.9×**<br><sub>34.8 → 553 tok/s</sub> | **15.9×**<br><sub>25.0 → 398 tok/s</sub> | **5.4×**<br><sub>36.0 → 195 tok/s</sub> | **20.2×**<br><sub>41.1 → 832 tok/s</sub> | **17.9×**<br><sub>22.9 → 410 tok/s</sub> |
-| Writing with DSpark | **24.5×**<br><sub>34.8 → 851 tok/s</sub> | — | **11.0×**<br><sub>36.0 → 396 tok/s</sub> | **25.4×**<br><sub>41.1 → 1,042 tok/s</sub> | **27.0×**<br><sub>22.9 → 619 tok/s</sub> |
+| Writing with DSpark | **24.5×**<br><sub>34.8 → 851 tok/s</sub> | — | **11.0×**<br><sub>36.0 → 396 tok/s</sub> | **28.9×**<br><sub>41.1 → 1,187 tok/s</sub> | **27.0×**<br><sub>22.9 → 619 tok/s</sub> |
 | VRAM | **2.5× less**<br><sub>5,785 → 2,283 MiB</sub> | **2.6× less**<br><sub>5,757 → 2,185 MiB</sub> | **2.8× less**<br><sub>5,480 → 1,952 MiB</sub> | **2.6× less**<br><sub>5,900 → 2,262 MiB</sub> | **2.8× less**<br><sub>5,558 → 1,986 MiB</sub> |
 
 ## Supported hardware
