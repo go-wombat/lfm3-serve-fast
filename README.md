@@ -27,6 +27,45 @@ LFM3-Audio-2B, time to first output over HTTP:
 | Speech to speech | **44 ms** to first audio<br><sub>11.5× real time</sub> |
 | Transcription | **17 ms** to first text |
 
+### Other GPUs
+
+Measured on RunPod at commit `32eb861`, one request at a time, 256 generated tokens per prompt.
+
+**LFM3-1.7B** against llama.cpp v1.1.1 on the same QAD-Q4_0 GGUF with every layer on the GPU:
+
+| GPU | llama.cpp | lfm3-serve-fast | + DSpark | First token, 8K-token prompt |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 5090 | 598 tok/s | 983 tok/s | **1,332 tok/s** | 188 → **157 ms** |
+| H100 SXM | 486 tok/s | 611 tok/s | **951 tok/s** | 637 → **88 ms** |
+| RTX PRO 4000 Blackwell | 339 tok/s | 463 tok/s | **799 tok/s** | 470 → **314 ms** |
+| L4 | 159 tok/s | 224 tok/s | **419 tok/s** | 1,012 → **586 ms** |
+| A100 80GB | 264 tok/s | **446 tok/s** | — | 3,472 → **195 ms** |
+| RTX A5000 | 268 tok/s | **360 tok/s** | — | 1,263 → **399 ms** |
+
+DSpark needs SM 8.9, so the A100 and RTX A5000 run without it.
+
+**Voltron 1.2 Mini** against Transformers BF16 as in its model card. Tables on the GPU, no DSpark:
+
+| GPU | Transformers | lfm3-serve-fast |
+| --- | ---: | ---: |
+| RTX 5090 | 38.9 tok/s | **846 tok/s** (21.8×) |
+| H100 SXM | 38.0 tok/s | **562 tok/s** (14.8×) |
+| RTX PRO 4000 Blackwell | 30.8 tok/s | **413 tok/s** (13.4×) |
+| L4 | 23.8 tok/s | **200 tok/s** (8.4×) |
+| A100 80GB | 24.8 tok/s | **407 tok/s** (16.4×) |
+| RTX A5000 | 27.6 tok/s | **330 tok/s** (12×) |
+
+**LFM3-Audio-2B**, time to first audio over HTTP:
+
+| GPU | Text to speech | Speech to speech |
+| --- | :---: | :---: |
+| RTX 5090 | **11 ms**<br><sub>42.4× real time</sub> | **22 ms**<br><sub>36.7× real time</sub> |
+| H100 SXM | **16 ms**<br><sub>33.4× real time</sub> | **31 ms**<br><sub>28.2× real time</sub> |
+| RTX PRO 4000 Blackwell | **14 ms**<br><sub>24.6× real time</sub> | **32 ms**<br><sub>20.7× real time</sub> |
+| L4 | **19 ms**<br><sub>12.8× real time</sub> | **52 ms**<br><sub>10.4× real time</sub> |
+| A100 80GB | **16 ms**<br><sub>23.4× real time</sub> | **36 ms**<br><sub>19.8× real time</sub> |
+| RTX A5000 | **23 ms**<br><sub>19.6× real time</sub> | **78 ms**<br><sub>16× real time</sub> |
+
 ## GPU memory
 
 Voltron adds six lookup tables to LFM3. Set `VOLTRON_TABLES=ram` to free **5.7 GiB of VRAM** and keep **98% of the speed**.
@@ -43,6 +82,8 @@ On the same prompts, **LFM3-1.7B + DSpark** ran at **351 tok/s in 1,856 MiB**. T
 ## Supported hardware
 
 Linux, Docker with NVIDIA GPU support and an Ampere or newer GPU. The desktop image uses CUDA 13. DSpark needs FP8 Tensor Cores (SM 8.9 or newer).
+
+Tested on the RTX A5000, A100, L4, H100, RTX PRO 2000 Blackwell, RTX PRO 4000 Blackwell and RTX 5090.
 
 ## Quick start
 
