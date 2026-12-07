@@ -5,6 +5,7 @@
 !compile-cuda.sh
 !native.cu
 !prefill.cuh
+!mx.cuh
 !draft.cuh
 !verify.cuh
 !voltron.cuh

@@ -21,6 +21,8 @@ static cudaStream_t stream;
 static cublasLtHandle_t blas;
 static cublasLtMatmulDescOpaque_t op;
 static cudaGraph_t graph;
+static bool mxfp8 = false, cache_mxfp8 = false;
+static std::map<const void *, U *> packed_weights;
 #define CHECK(x)                                                               \
   do {                                                                         \
     auto e = (x);                                                              \
@@ -36,6 +38,20 @@ extern "C" int init() {
           gpu.minor, gpu.multiProcessorCount);
   if (gpu.major < 8)
     return cudaErrorNotSupported;
+  const char *mode = std::getenv("LFM3_PREFILL");
+  if (!mode)
+    mode = "bf16";
+  cache_mxfp8 = !strcmp(mode, "mxfp8-cached");
+  mxfp8 = cache_mxfp8 || !strcmp(mode, "mxfp8");
+  if (!mxfp8 && strcmp(mode, "bf16")) {
+    fprintf(stderr, "LFM3_PREFILL expects bf16, mxfp8 or mxfp8-cached\n");
+    return cudaErrorInvalidValue;
+  }
+  if (mxfp8 && (CUDART_VERSION < 12080 || (gpu.major != 10 && gpu.major != 12))) {
+    fprintf(stderr, "MXFP8 requires Blackwell and a CUDA 12.8+ build\n");
+    return cudaErrorNotSupported;
+  }
+  fprintf(stderr, "LFM3 prefill %s\n", mode);
   CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   auto transpose = CUBLAS_OP_T;
   if (cublasLtCreate(&blas) ||
@@ -90,7 +106,14 @@ extern "C" int alloc(void **p, size_t n) {
   CHECK(cudaMalloc(p, n));
   return 0;
 }
-extern "C" void release(void *p) { cudaFree(p); }
+extern "C" void release(void *p) {
+  auto it = packed_weights.find(p);
+  if (it != packed_weights.end()) {
+    cudaFree(it->second);
+    packed_weights.erase(it);
+  }
+  cudaFree(p);
+}
 extern "C" int upload(void *p, const void *src, size_t n) {
   CHECK(cudaMemcpyAsync(p, src, n, cudaMemcpyHostToDevice, stream));
   return cudaStreamSynchronize(stream);
@@ -615,6 +638,9 @@ prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
   return choice ? &*choice : nullptr;
 }
 #include "verify.cuh"
+#if CUDART_VERSION >= 12080
+#include "mx.cuh"
+#endif
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows, bool verifying) {
   if (verifying && fast_verify && n >= 3 && rows % 16 == 0) {
@@ -697,6 +723,11 @@ extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
     else
       short_prompt<2048, 12><<<rows / 16, 32, 0, stream>>>(w, x, y, n, rows);
   } else {
+#if CUDART_VERSION >= 12080
+    // Keep the 16-row attention gate in BF16. MX scales use 128-row tiles.
+    if (mxfp8 && n >= 128 && rows % 128 == 0)
+      return mx(w, x, y, scratch, n, k, rows);
+#endif
     if (k == 2048)
       project<true, 2048><<<rows / 4, 128, 0, stream>>>(w, x, scratch, rows);
     else
