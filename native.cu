@@ -1,6 +1,11 @@
 // LFM3-1.7B QAD. Rust owns weights, buffers, graph lifetime and scheduling.
 #include <cstdio>
 #include <cuda_fp8.h>
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#include <cuda_fp4.h>
+#endif
+#include <cstdlib>
+#include <cstring>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -10,6 +15,8 @@
 #include <optional>
 using B = __nv_bfloat16;
 using U = unsigned char;
+// Set once when the optional draft model loads.
+static bool fast_verify = false, fast_draft = false, nvfp4 = false;
 static cudaStream_t stream;
 static cublasLtHandle_t blas;
 static cublasLtMatmulDescOpaque_t op;
@@ -610,6 +617,13 @@ prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
 #include "verify.cuh"
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows, bool verifying) {
+  if (verifying && fast_verify && n >= 3 && rows % 16 == 0) {
+    if (k == 2048)
+      narrow<2048, 8><<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
+    else
+      narrow<7680, 8><<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
+    return cudaPeekAtLastError();
+  }
   if (verifying) {
     switch (n) {
     case 2:
@@ -858,14 +872,17 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
                           int n, bool verifying) {
   rotary<<<dim3(20, n), 64, 0, stream>>>(q, k, v, qw, kw, kv, pos, cap, local);
   if (n > 1 && !verifying) {
-    text_flash<<<dim3((n + 63) / 64, 16), 128, 0, stream>>>(q, kv, g, pos,
-                                                            local, y, n, cap);
+    text_flash<64><<<dim3((n + 63) / 64, 16), 128, 0, stream>>>(
+        q, kv, g, pos, local, y, n, cap);
     return;
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
-  if (!local && cap >= 4096)
+  if (fast_verify && verifying && !local && cap >= 8192 && n >= 2)
+    text_flash<32><<<dim3(4, (n + 3) / 4, splits), 32, 0, stream>>>(
+        q, kv, nullptr, pos, false, nullptr, n, cap, parts);
+  else if (!local && cap >= 4096)
     attend<4><<<dim3(1, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
-                                                   false, splits);
+                                                      false, splits);
   else
     attend<1><<<dim3(4, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    local, splits);

@@ -1,3 +1,55 @@
+// Verify up to eight positions together. Eight warps split the reduction
+// over K and share one 16-row output tile. Weights keep their Q4 layout.
+template <int K, int W>
+__global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4,
+      t = lane % 4;
+  int row = blockIdx.x * 16 + g;
+  const half *scale = (const half *)(w + rows * K / 2);
+  float c[4] = {};
+#pragma unroll 2
+  for (int j = warp; j < K / 32; j += W) {
+    unsigned a[2][4];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      int i = (row + h * 8) * K / 32 + j;
+      unsigned z = ((const unsigned *)w)[4 * i + t];
+      float d = scale[i];
+#pragma unroll
+      for (int b = 0; b < 2; b++)
+        for (int u = 0; u < 2; u++) {
+          unsigned v = z >> (4 * b + 16 * u);
+          a[b][2 * u + h] =
+              bf16x2(d * (int(v & 15) - 8), d * (int((v >> 8) & 15) - 8));
+        }
+    }
+    const unsigned *f = (const unsigned *)(x + (g % n) * K + j * 32 + t * 4);
+    mma16816(c, a[0], f[0], f[1]);
+    mma16816(c, a[1], f[8], f[9]);
+  }
+  __shared__ float4 sums[W][32];
+  sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+  __syncthreads();
+  if (!warp) {
+    float4 s = sums[0][lane];
+    for (int i = 1; i < W; i++) {
+      auto v = sums[i][lane];
+      s.x += v.x;
+      s.y += v.y;
+      s.z += v.z;
+      s.w += v.w;
+    }
+    if (2 * t < n) {
+      y[2 * t * rows + row] = B(s.x);
+      y[2 * t * rows + row + 8] = B(s.z);
+    }
+    if (2 * t + 1 < n) {
+      y[(2 * t + 1) * rows + row] = B(s.y);
+      y[(2 * t + 1) * rows + row + 8] = B(s.w);
+    }
+  }
+}
+
 // Reuse each activation across two output rows while preserving the
 // single-token reduction order.
 template <int N, int K> __global__ void prep_f(const B *x, float4 *y) {

@@ -21,7 +21,7 @@ unsafe fn replay_cached(slot: &OnceCell<Graph>, run: impl FnOnce() -> Result<()>
 }
 
 extern "C" {
-    fn spark_supported() -> i32;
+    fn spark_config(mode: *const std::ffi::c_char) -> i32;
     fn download(dst: P, src: P, n: usize) -> i32;
     pub(super) fn multihead(w: P, c: P, s: P, x: P, sc: P, tmp: P, id: P, pos: P, n: i32);
     fn pack_bias(x: P, y: P) -> i32;
@@ -57,17 +57,25 @@ pub(super) struct State {
 }
 impl DSpark {
     pub(super) fn load(path: &Path) -> Result<Self> {
-        if unsafe { spark_supported() } == 0 {
-            return Err("DSpark requires FP8 Tensor Cores (SM 89 or newer)".into());
-        }
+        let mode = std::ffi::CString::new(
+            std::env::var("LFM3_DSPARK_MODE").unwrap_or_else(|_| "auto".into()),
+        )?;
+        let fp4 = match unsafe { spark_config(mode.as_ptr()) } {
+            0 => false,
+            1 => true,
+            -2 => return Err("LFM3_DSPARK_MODE must be auto, fast, draft or reference".into()),
+            _ => return Err("DSpark requires FP8 Tensor Cores (SM 89 or newer)".into()),
+        };
         let f = Weights::open(path)?;
-        let tmp = Buf::new(32000 * 2048)?;
+        let tmp = (!fp4).then(|| Buf::new(32000 * 2048)).transpose()?;
         let mut weights = vec![];
         // Pointer order matches Model and Layer in draft.cuh.
         let matrix = |name: &str, rows: usize, k: usize| -> Result<Buf> {
             let x = f.get(name, &[rows, k])?;
-            let y = Buf::new(rows * (k + 4))?;
-            check(unsafe { spark_pack(x.0, y.0, tmp.0, rows as i32, k as i32) })?;
+            let stride = if fp4 { k / 2 + k / 16 } else { k + 4 };
+            let y = Buf::new(rows * stride)?;
+            let scratch = tmp.as_ref().map_or(null_mut(), |b| b.0);
+            check(unsafe { spark_pack(x.0, y.0, scratch, rows as i32, k as i32) })?;
             Ok(y)
         };
         weights.push(matrix("fc.weight", 2048, 8192)?);

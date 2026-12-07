@@ -28,7 +28,81 @@ __global__ void arrange8(const unsigned *x, unsigned *y, int k) {
   y[(r / 16) * (4 * k) + (j / 8) * 128 + ((j % 8) / 4) * 64 + (r % 16) * 4 +
     j % 4] = x[i];
 }
+// NVFP4 uses one E4M3 scale per 16 values. Only weights need the MMA layout.
+template <bool W>
+__global__ void pack4(const B *x, unsigned *y, int rows, int k) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * k / 16)
+    return;
+  int row = i / (k / 16), j = i % (k / 16), u = j % 4;
+  float vmax = 0, v[16];
+  for (int z = 0; z < 16; z++) {
+    v[z] = float(x[i * 16 + z]);
+    vmax = fmaxf(vmax, fabsf(v[z]));
+  }
+  // Power-of-two gains keep the block scales in E4M3 range.
+  float gain = W ? 512.f : 8.f;
+  F8 s = F8(fmaxf(vmax * (gain / 6.f), .001953125f));
+  float inv = gain / float(s);
+  // Store four scales per 64 values after the packed nibbles.
+  int p = (row / 16) * (k / 64) + j / 4;
+  ((U *)(y + rows * k / 8))[W ? p * 64 + (row % 16) * 4 + u : i] = s.__x;
+  for (int h = 0; h < 2; h++) {
+    unsigned z = 0;
+    for (int t = 0; t < 4; t++) {
+      int b = h * 8 + t * 2;
+      z |=
+          unsigned(__nv_fp4x2_e2m1(make_float2(v[b] * inv, v[b + 1] * inv)).__x)
+          << (8 * t);
+    }
+    int a = u * 2 + h;
+    y[W ? p * 128 + (a / 4) * 64 + ((row % 16) / 8) * 32 + (row % 8) * 4 + a % 4
+        : i * 2 + h] = z;
+  }
+#endif
+}
+__global__ void mul4(const unsigned *w, const unsigned *x, B *y, int rows,
+                     int k, int n) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = blockIdx.x,
+      part = threadIdx.x / 32;
+  int tok = (blockIdx.y * 8 + g) % n;
+  float c[4] = {};
+  for (int i = part; i < k / 64; i += blockDim.x / 32) {
+    int p = warp * (k / 64) + i;
+    auto a = w + p * 128 + lane, b = x + tok * k / 8 + i * 8 + t;
+    unsigned sa = w[rows * k / 8 + p * 16 + g + 8 * (t % 2)],
+             sb = x[n * k / 8 + tok * k / 64 + i];
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_"
+        "vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[32]), "r"(a[64]), "r"(a[96]), "r"(b[0]), "r"(b[4]),
+          "r"(sa), "r"(sb));
+  }
+  __shared__ float z[8][4][32];
+  for (int i = 0; i < 4; i++)
+    z[part][i][lane] = c[i];
+  __syncthreads();
+  if (!part)
+    for (int i = 0; i < 4; i++) {
+      float v = z[0][i][lane];
+      for (int h = 1; h < blockDim.x / 32; h++)
+        v += z[h][i][lane];
+      int r = blockIdx.y * 8 + 2 * t + i % 2;
+      if (r < n)
+        y[r * rows + warp * 16 + g + i / 2 * 8] = B(v / 4096.f);
+    }
+#endif
+}
+
 extern "C" int spark_pack(const B *x, U *w, U *tmp, int rows, int k) {
+  if (nvfp4) {
+    pack4<true><<<rows * k / 4096, 256, 0, stream>>>(x, (unsigned *)w, rows, k);
+    return cudaStreamSynchronize(stream);
+  }
   quant<<<rows, 256, 0, stream>>>(x, (F8 *)tmp, (float *)(w + rows * k), k);
   arrange8<<<rows * k / 1024, 256, 0, stream>>>((unsigned *)tmp, (unsigned *)w,
                                                 k);
@@ -185,7 +259,7 @@ __global__ void choose(const float *s, const long long *map, int *id) {
     *id = ix[0] + map[ix[0]];
 }
 __global__ void confidence(const B *x, const B *mark, const B *w, const B *b,
-                           int *id) {
+                           int *id, bool fast) {
   int j = threadIdx.x;
   float p = 1, e = 1, best = 0;
   int n = 2;
@@ -195,9 +269,10 @@ __global__ void confidence(const B *x, const B *mark, const B *w, const B *b,
       a += float(x[r * 2048 + k]) * float(w[k]);
     p /= 1 + expf(-sum(a) - float(*b));
     e += p;
-    // Measured draft plus verification times in milliseconds, RTX PRO 2000.
+    // MMA verifies several positions at nearly the same cost.
     float c[] = {5.85f, 6.4f, 7.02f, 7.61f, 8.43f, 9.43f, 10.02f};
-    float speed = e / c[r];
+    float cost = fast && r ? 6.f + .15f * r : c[r];
+    float speed = e / cost;
     if (speed > best) {
       best = speed;
       n = r + 2;
@@ -218,15 +293,22 @@ struct Model {
 struct Work {
   B joined[128 * 8192], ctx[128 * 2048], x[7 * 2048], u[8 * 2048], q[7 * 2048],
       k[128 * 512], v[128 * 512], a[7 * 6144], b[7 * 6144], logits[7 * 32000];
-  float parts[128 * 32 * 130], scores[32000], sc[128];
+  float parts[112 * 128 * 130], scores[32000], sc[128];
   unsigned tmp[128 * 8192 / 4];
 };
 extern "C" size_t spark_bytes() { return sizeof(Work); }
 enum class Pass : int { Draft, Prefill, GlobalOnly };
 extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
-                         int *id, int offset, int n, Pass mode, B *const *states,
-                         int global_cap, int ring) {
+                         int *id, int offset, int n, Pass mode,
+                         B *const *states, int global_cap, int ring) {
   auto mm = [&](B *w, B *x, B *y, int n, int k, int rows) {
+    if (nvfp4) {
+      pack4<false><<<(n * k + 2047) / 2048, 128, 0, stream>>>(x, d->tmp, n, k);
+      int threads = n > 8 ? 32 : rows <= 2048 ? 256 : rows <= 6144 ? 128 : 32;
+      mul4<<<dim3(rows / 16, (n + 7) / 8), threads, 0, stream>>>(
+          (unsigned *)w, d->tmp, y, rows, k, n);
+      return;
+    }
     quant<<<n, 256, 0, stream>>>(x, (F8 *)d->tmp, d->sc, k);
     if (rows <= 6144 && n <= 8) {
       int p = rows <= 512 ? 16 : rows <= 2048 ? 4 : 2;
@@ -263,8 +345,12 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     mm(l.q, d->u, d->q, 7, 2048, 2048);
     rot<<<dim3(16, 7), 64, 0, stream>>>(d->q, l.qn, nullptr, id + 1, 16, cap);
     kv(d->u, 7, id + 1);
-    int splits = i == 3 ? 32 : 8;
-    if (i == 3)
+    bool tiled = fast_draft && i == 3 && cap >= 8192;
+    int splits = tiled ? 128 : i == 3 ? 32 : 8;
+    if (tiled)
+      text_flash<32, true><<<dim3(4, 2, splits), 32, 0, stream>>>(
+          d->q, cache, nullptr, id + 1, false, nullptr, 7, cap, d->parts);
+    else if (i == 3)
       attend<4, true><<<dim3(1, 7, splits), 128, 0, stream>>>(
           d->q, cache, d->parts, id + 1, cap, false, splits);
     else
@@ -288,7 +374,8 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
                                      id + 2 + j, d->scores);
       choose<<<1, 256, 0, stream>>>(d->scores, m->map, id + 3 + j);
     }
-    confidence<<<1, 256, 0, stream>>>(d->u, m->m1, m->cw, m->cb, id);
+    confidence<<<1, 256, 0, stream>>>(d->u, m->m1, m->cw, m->cb, id,
+                                      fast_verify);
   }
   return cudaPeekAtLastError();
 }
@@ -300,10 +387,31 @@ extern "C" int pack_bias(const B *x, U *y) {
   return cudaStreamSynchronize(stream);
 }
 
-extern "C" int spark_supported() {
+// Query the selected CUDA image, including when a portable build uses PTX.
+__device__ const int native_fp4 =
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    1;
+#else
+    0;
+#endif
+
+extern "C" int spark_config(const char *mode) {
   cudaFuncAttributes attr{};
-  return cudaFuncGetAttributes(&attr, spark::gemm) == cudaSuccess &&
-         attr.binaryVersion >= 89 && attr.ptxVersion >= 89;
+  int fp4 = 0;
+  if (cudaFuncGetAttributes(&attr, spark::gemm) != cudaSuccess ||
+      attr.binaryVersion < 89 || attr.ptxVersion < 89 ||
+      cudaMemcpyFromSymbol(&fp4, native_fp4, sizeof(fp4)) != cudaSuccess)
+    return -1;
+  if (!strcmp(mode, "auto"))
+    mode = fp4 ? "fast" : "reference";
+  if (strcmp(mode, "fast") && strcmp(mode, "draft") &&
+      strcmp(mode, "reference"))
+    return -2;
+  fast_verify = !strcmp(mode, "fast");
+  fast_draft = strcmp(mode, "reference") != 0;
+  nvfp4 = fast_draft && fp4;
+  fprintf(stderr, "DSpark mode %s, %s draft\n", mode, nvfp4 ? "NVFP4" : "FP8");
+  return nvfp4;
 }
 extern "C" int download(void *d, void *s, size_t n) {
   CHECK(cudaMemcpyAsync(d, s, n, cudaMemcpyDeviceToHost, stream));

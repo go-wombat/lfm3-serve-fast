@@ -43,17 +43,26 @@ __device__ __forceinline__ int kv_index(int row, int col) {
   return row * 128 + (col ^ ((row & 7) * 8));
 }
 
-// Causal prompt attention, 64 queries per block.
+// Prefill uses 64 positions for one head. Split verification shares each
+// KV tile across four positions and four heads. The draft sees its full block.
+template <int T, bool full = false>
 __global__ void __launch_bounds__(128)
     text_flash(const B *x, const B *cache, const B *gates, const int *pos,
-               bool sliding, B *out, int m, int cap) {
-  constexpr int T = 64;
+               bool sliding, B *out, int m, int cap, float *parts = nullptr) {
+  constexpr bool split = T == 32;
   __shared__ __align__(16) B ks[T * 128], vs[T * 128];
   int h = blockIdx.y, kv = h / 4, warp = threadIdx.x / 32,
       lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   int start = *pos;
   int base = blockIdx.x * 64,
       row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
+  if constexpr (split) {
+    kv = blockIdx.x;
+    h = kv * 4 + g % 4;
+    base = blockIdx.y * 4;
+    row[0] = base + g / 4;
+    row[1] = row[0] + 2;
+  }
   const unsigned *words = reinterpret_cast<const unsigned *>(x);
   unsigned q[8][4]; // the warp's 16 queries as the A operand, one register set
                     // per 16 of the 128 dimensions
@@ -66,29 +75,36 @@ __global__ void __launch_bounds__(128)
   }
   int from = sliding ? max(0, start + base - 255) : 0,
       to = start + min(base + 64, m);
+  if constexpr (split) {
+    int span = ((start + m + T * gridDim.z - 1) / (T * gridDim.z)) * T;
+    from = blockIdx.z * span;
+    to = min(start + m, from + span);
+  }
   float o[16][4] = {}, peak[2] = {-INFINITY, -INFINITY}, sum[2] = {};
   const float scale =
       0.08838834764831845f * 1.4426950408889634f; // 1 / sqrt(128), for exp2
   // Stage V while computing QK, then stage the next K during softmax and PV.
   auto load = [&](B *tile, int key0, int col) {
-    for (int i = threadIdx.x; i < T * 16; i += 128) {
+    for (int i = threadIdx.x; i < T * 16; i += blockDim.x) {
       int r = i / 16, c = i % 16 * 8, key = key0 + r;
       copy16(tile + kv_index(r, c),
-             cache + (min(key, to - 1) % cap) * 512 + col + kv * 128 + c,
+             cache + (split ? min(key, to - 1) : min(key, to - 1) % cap) * 512 +
+                 col + kv * 128 + c,
              key < to);
     }
     asm volatile("cp.async.commit_group;");
   };
-  load(ks, from, 0);
+  if (from < to)
+    load(ks, from, 0);
   for (int key0 = from; key0 < to; key0 += T) {
     // Finish reading the previous V before replacing it.
     __syncthreads();
     load(vs, key0, cap * 512);
     asm volatile("cp.async.wait_group 1;");
     __syncthreads();
-    float s[8][4] = {}; // scores for keys 8b..8b+7: rows g (0, 1) and g + 8 (2,
-                        // 3), keys 2t and 2t + 1
-    for (int b = 0; b < 8; ++b)
+    float s[T / 8][4] = {}; // scores for keys 8b..8b+7: rows g (0, 1) and g + 8
+                            // (2, 3), keys 2t and 2t + 1
+    for (int b = 0; b < T / 8; ++b)
       for (int j = 0; j < 8; j += 2) {
         unsigned k[4]; // keys 8b..8b+7: dimensions 16j.., 16j+8.., 16(j+1)..,
                        // 16(j+1)+8..
@@ -105,16 +121,16 @@ __global__ void __launch_bounds__(128)
     float high[2] = {peak[0], peak[1]};
     bool dense = !sliding && key0 + T <= start + base;
     if (!dense) {
-      for (int b = 0; b < 8; ++b)
+      for (int b = 0; b < T / 8; ++b)
         for (int e = 0; e < 4; ++e) {
           int i = e / 2, r = row[i], local = 8 * b + 2 * t + (e & 1),
               key = key0 + local;
-          if (key >= to || key > start + r ||
+          if (key >= to || (!full && key > start + r) ||
               (sliding && key <= start + r - 256))
             s[b][e] = -INFINITY;
         }
     }
-    for (int b = 0; b < 8; ++b)
+    for (int b = 0; b < T / 8; ++b)
       for (int e = 0; e < 4; ++e) {
         s[b][e] *= scale;
         high[e / 2] = fmaxf(high[e / 2], s[b][e]);
@@ -129,8 +145,8 @@ __global__ void __launch_bounds__(128)
       peak[r] = high[r];
       sum[r] *= factor[r];
     }
-    unsigned p[4][4]; // probabilities as the A operand over keys 16j..16j+15
-    for (int b = 0; b < 8; ++b) {
+    unsigned p[T / 16][4];
+    for (int b = 0; b < T / 8; ++b) {
       float v0 = exp2f(s[b][0] - high[0]), v1 = exp2f(s[b][1] - high[0]);
       float v2 = exp2f(s[b][2] - high[1]), v3 = exp2f(s[b][3] - high[1]);
       sum[0] += v0 + v1;
@@ -147,7 +163,7 @@ __global__ void __launch_bounds__(128)
     asm volatile("cp.async.wait_group 1;");
     __syncthreads();
     for (int d = 0; d < 16; d += 2)
-      for (int j = 0; j < 4; ++j) {
+      for (int j = 0; j < T / 16; ++j) {
         unsigned
             v[4]; // keys 16j.. and 16j+8.. for dimensions 8d.. and 8(d+1)..
         ldsm4t(v, vs + kv_index(16 * j + 8 * (lane / 8 % 2) + lane % 8,
@@ -161,6 +177,18 @@ __global__ void __launch_bounds__(128)
     sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 2);
     if (row[i] >= m)
       continue;
+    if constexpr (split) {
+      float *r = parts + ((row[i] * 16 + h) * gridDim.z + blockIdx.z) * 130;
+      if (!t) {
+        r[128] = sum[i] > 0 ? peak[i] * 0.69314718056f : -INFINITY;
+        r[129] = sum[i];
+      }
+      for (int d = 0; d < 16; d++) {
+        r[d * 8 + t * 2] = o[d][2 * i];
+        r[d * 8 + t * 2 + 1] = o[d][2 * i + 1];
+      }
+      continue;
+    }
     float gate = float(B(1.f / (1.f + expf(-float(gates[row[i] * 16 + h])))));
     float total = sum[i] > 0 ? sum[i] : 1.f; // rows that see no key stay zero
     for (int d = 0; d < 16; ++d) {
