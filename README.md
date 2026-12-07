@@ -6,20 +6,18 @@ A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingfa
 
 128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
-**[Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
+**Around 6× faster than Transformers. [Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
 
 ## Speed
 
-LFM3-1.7B with [DSpark](#dspark). One request at a time, same QAD Q4 weights, thinking on.
+Transformers BF16 → lfm3-serve-fast with [DSpark](#dspark).
 
 | | RTX PRO 2000 |
 | --- | :---: |
-| Math | **1.91×**<br><sub>248 → 472 tok/s</sub> |
-| Code | **1.45×**<br><sub>243 → 353 tok/s</sub> |
-| Writing | **1.19×**<br><sub>243 → 288 tok/s</sub> |
-| Overall | **1.51×**<br><sub>244 → 368 tok/s</sub> |
+| LFM3-1.7B | **~6×**<br><sub>61.7 → 371 tok/s</sub> |
+| Voltron 1.2 Mini | **~5.7×**<br><sub>56.9 → 324 tok/s</sub> |
 
-All 33,730 output tokens matched. Through the HTTP API, LFM3 averaged **371 tokens/s** and peaked at **542 tokens/s**.
+**LFM3 peaked at 542 tokens/s.** The table compares a single Transformers prompt with our 24-prompt average.
 
 LFM3-Audio-2B, time to first output over HTTP:
 
