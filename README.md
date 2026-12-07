@@ -14,10 +14,12 @@ Transformers BF16 → lfm3-serve-fast with [DSpark](#dspark).
 
 | | RTX PRO 2000 |
 | --- | :---: |
-| LFM3-1.7B | **~6×**<br><sub>61.7 → 371 tok/s</sub> |
-| Voltron 1.2 Mini | **~5.7×**<br><sub>56.9 → 324 tok/s</sub> |
+| LFM3-1.7B | **7.5×**<br><sub>61.7 → 465 tok/s</sub> |
+| Voltron 1.2 Mini | **7.2×**<br><sub>56.9 → 407 tok/s</sub> |
 
-**LFM3 peaked at 542 tokens/s.** The table compares a single Transformers prompt with our 24-prompt average.
+**LFM3 peaked at 812 tokens/s. Voltron peaked at 704 tokens/s.** The table compares a single Transformers prompt with our 24-prompt average.
+
+With 62K tokens already in context, LFM3 generates another **512 tokens in 1.63 seconds**.
 
 LFM3-Audio-2B, time to first output over HTTP:
 
@@ -55,13 +57,13 @@ Voltron adds six lookup tables to LFM3. Set `VOLTRON_TABLES=ram` to free **5.7 G
 
 | | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 | RTX PRO 2000 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Tables on GPU | 8,067 MiB<br><sub>560 tok/s</sub> | 7,969 MiB<br><sub>405 tok/s</sub> | 7,736 MiB<br><sub>197 tok/s</sub> | 8,046 MiB<br><sub>845 tok/s</sub> | 7,770 MiB<br><sub>417 tok/s</sub> | 7,570 MiB<br><sub>222 tok/s</sub> |
+| Tables on GPU | 8,067 MiB<br><sub>560 tok/s</sub> | 7,969 MiB<br><sub>405 tok/s</sub> | 7,736 MiB<br><sub>197 tok/s</sub> | 8,046 MiB<br><sub>845 tok/s</sub> | 7,770 MiB<br><sub>417 tok/s</sub> | 7,570 MiB<br><sub>221 tok/s</sub> |
 | Tables in RAM | **2,283 MiB**<br><sub>553 tok/s</sub> | **2,185 MiB**<br><sub>398 tok/s</sub> | **1,952 MiB**<br><sub>195 tok/s</sub> | **2,262 MiB**<br><sub>832 tok/s</sub> | **1,986 MiB**<br><sub>410 tok/s</sub> | **1,776 MiB**<br><sub>218 tok/s</sub> |
-| Tables in RAM + DSpark | **2,739 MiB**<br><sub>749 tok/s</sub> | — | **2,440 MiB**<br><sub>337 tok/s</sub> | **2,720 MiB**<br><sub>1,042 tok/s</sub> | **2,444 MiB**<br><sub>619 tok/s</sub> | **2,218 MiB**<br><sub>318 tok/s</sub> |
+| Tables in RAM + DSpark | **2,739 MiB**<br><sub>749 tok/s</sub> | — | **2,440 MiB**<br><sub>337 tok/s</sub> | **2,720 MiB**<br><sub>1,042 tok/s</sub> | **2,444 MiB**<br><sub>619 tok/s</sub> | **2,086 MiB**<br><sub>404 tok/s</sub> |
 
 Moving the tables to RAM gave identical answers on all 24 prompts. The tables stay in BF16 in both modes.
 
-On the same prompts, **LFM3-1.7B + DSpark** ran at **351 tok/s in 1,856 MiB**. The context cache grows with your input.
+On the RTX PRO 2000, **LFM3-1.7B + DSpark** ran at **456 tok/s in 1,724 MiB** on the same prompts. The context cache grows with your input.
 
 Voltron with its tables in RAM, how many times faster than Transformers with its tables in RAM:
 
@@ -112,6 +114,10 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 ### DSpark
+
+DSpark predicts several tokens ahead and verifies them in a single pass. The engine adjusts the draft length as it generates.
+
+On RTX 50 series and RTX PRO Blackwell GPUs, the engine uses native NVFP4 Tensor Cores for the draft model. It packs the weights at startup from the same checkpoint.
 
 Download the [draft model](https://huggingface.co/rasyosef/LFM3-1.7B-DSpark) and restart with `--dspark`. The API stays the same.
 
@@ -215,10 +221,26 @@ Pass one startup flag after the Docker image name. Omit it for standard decoding
 
 Layer looping and adapters are unavailable on Voltron. Its tables default to GPU memory. Pass `-e VOLTRON_TABLES=ram` to Docker to keep them in system RAM.
 
+### DSpark modes
+
+Set `LFM3_DSPARK_MODE` when starting the server with `--dspark`.
+
+| Mode | What it does |
+| --- | --- |
+| `auto` | Default. Selects `fast` on supported Blackwell GPUs and `reference` elsewhere. |
+| `fast` | Uses Tensor Cores for verification, tunes draft length for speed and shares KV reads across tokens. |
+| `draft` | Accelerates the draft model while keeping the original target model calculations. |
+| `reference` | Uses the original FP8 draft and verification kernels. |
+
+Both `fast` and `draft` use NVFP4 where supported and FP8 elsewhere. The main model stays in Q4. Fast verification can change the generated text.
+
+To force fast mode, add `-e LFM3_DSPARK_MODE=fast` before the Docker image name.
+
 ## How it works
 
 - **Rust + CUDA.** The same engine runs text generation, speech recognition and speech synthesis.
 - **Packed weights.** CUDA kernels read Q4 blocks directly during generation.
-- **DSpark.** A small model proposes several tokens. LFM3 checks them in one pass.
+- **DSpark.** A small model predicts several tokens at once. Custom CUDA kernels verify them together and adapt the draft length on the fly.
+- **Long context.** Multiple attention heads and speculative tokens share the same KV reads, reducing memory traffic as the conversation grows.
 - **Prefix caching.** Ask another question about the same document and the engine reuses the shared part of the prompt.
 - **Voltron.** The GPU looks up only the rows it needs from each table, even when the tables live in RAM.
