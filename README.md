@@ -6,7 +6,7 @@ A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingfa
 
 128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
-**Up to 21.7× faster than Transformers. [Voltron at 318 tokens/s in 2.2 GiB of VRAM.](#gpu-memory)**
+**Up to 27× faster than Transformers. [Voltron at 1,042 tokens/s in 2.7 GiB of VRAM.](#gpu-memory)**
 
 ## Speed
 
@@ -53,14 +53,23 @@ LFM3-Audio-2B on the same cards, time to first audio over HTTP:
 
 Voltron adds six lookup tables to LFM3. Set `VOLTRON_TABLES=ram` to free **5.7 GiB of VRAM** and keep **98% of the speed**.
 
-| RTX PRO 2000 | Tables on GPU | Tables in RAM |
-| --- | ---: | ---: |
-| Voltron | 7,570 MiB · 222 tok/s | **1,776 MiB** · 218 tok/s |
-| Voltron + DSpark | 8,012 MiB · 324 tok/s | **2,218 MiB** · 318 tok/s |
+| | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 | RTX PRO 2000 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Tables on GPU | 8,067 MiB<br><sub>560 tok/s</sub> | 7,969 MiB<br><sub>405 tok/s</sub> | 7,736 MiB<br><sub>197 tok/s</sub> | 8,046 MiB<br><sub>845 tok/s</sub> | 7,770 MiB<br><sub>417 tok/s</sub> | 7,570 MiB<br><sub>222 tok/s</sub> |
+| Tables in RAM | **2,283 MiB**<br><sub>553 tok/s</sub> | **2,185 MiB**<br><sub>398 tok/s</sub> | **1,952 MiB**<br><sub>195 tok/s</sub> | **2,262 MiB**<br><sub>832 tok/s</sub> | **1,986 MiB**<br><sub>410 tok/s</sub> | **1,776 MiB**<br><sub>218 tok/s</sub> |
+| Tables in RAM + DSpark | **2,739 MiB**<br><sub>749 tok/s</sub> | — | **2,440 MiB**<br><sub>337 tok/s</sub> | **2,720 MiB**<br><sub>1,042 tok/s</sub> | **2,444 MiB**<br><sub>619 tok/s</sub> | **2,218 MiB**<br><sub>318 tok/s</sub> |
 
 Moving the tables to RAM gave identical answers on all 24 prompts. The tables stay in BF16 in both modes.
 
 On the same prompts, **LFM3-1.7B + DSpark** ran at **351 tok/s in 1,856 MiB**. The context cache grows with your input.
+
+Voltron with its tables in RAM, how many times faster than Transformers with its tables in RAM:
+
+| | H100 | A100 | L4 | RTX 5090 | RTX PRO 4000 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Writing | **15.9×**<br><sub>34.8 → 553 tok/s</sub> | **15.9×**<br><sub>25.0 → 398 tok/s</sub> | **5.4×**<br><sub>36.0 → 195 tok/s</sub> | **20.2×**<br><sub>41.1 → 832 tok/s</sub> | **17.9×**<br><sub>22.9 → 410 tok/s</sub> |
+| Writing with DSpark | **21.5×**<br><sub>34.8 → 749 tok/s</sub> | — | **9.4×**<br><sub>36.0 → 337 tok/s</sub> | **25.4×**<br><sub>41.1 → 1,042 tok/s</sub> | **27.0×**<br><sub>22.9 → 619 tok/s</sub> |
+| VRAM | **2.5× less**<br><sub>5,785 → 2,283 MiB</sub> | **2.6× less**<br><sub>5,757 → 2,185 MiB</sub> | **2.8× less**<br><sub>5,480 → 1,952 MiB</sub> | **2.6× less**<br><sub>5,900 → 2,262 MiB</sub> | **2.8× less**<br><sub>5,558 → 1,986 MiB</sub> |
 
 ## Supported hardware
 
