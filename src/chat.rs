@@ -18,7 +18,7 @@ pub struct Chat {
     engine: Engine,
     audio: Option<Audio>,
 }
-fn sampling(d: &Value) -> Result<Option<Sampling>> {
+fn sampling(d: &Value, lfm3_text: bool) -> Result<Option<Sampling>> {
     let number = |key: &str, default: f32| -> Result<f32> {
         if d[key].is_null() {
             return Ok(default);
@@ -27,11 +27,14 @@ fn sampling(d: &Value) -> Result<Option<Sampling>> {
             .as_f64()
             .ok_or("expected numeric sampling parameter")? as f32)
     };
-    let temperature = number("temperature", 0.)?;
+    let temperature = number("temperature", if lfm3_text { 0.1 } else { 0. })?;
     let top_p = number("top_p", 1.)?;
-    let penalty = number("repetition_penalty", 1.)?;
+    // Explicit temperature zero keeps the original unpenalized greedy path.
+    let general = lfm3_text && temperature > 0.;
+    let penalty = number("repetition_penalty", if general { 1.1 } else { 1. })?;
+    let default_k = if general { 50 } else { 0 };
     let k = if d["top_k"].is_null() {
-        0
+        default_k
     } else {
         d["top_k"].as_i64().ok_or("expected integer top_k")?
     };
@@ -150,7 +153,7 @@ impl Session<'_> {
         let (model, context_size) = model(self.audio.is_some(), self.engine.is_voltron());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
-            || self.audio.is_none()
+            || self.engine.is_voltron()
                 && d.get("temperature")
                     .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
         {
@@ -268,7 +271,11 @@ impl Session<'_> {
         if ids.is_empty() || limit == 0 || limit > context_size.saturating_sub(ids.len()) {
             return Err("invalid length or context exceeded".into());
         }
-        let sampling = if audio.is_some() { sampling(&d)? } else { None };
+        let sampling = if self.engine.is_voltron() {
+            None
+        } else {
+            sampling(&d, model == MODEL)?
+        };
         let stop = match &d["stop"] {
             Value::Null => vec![],
             Value::String(s) => vec![s.clone()],
@@ -533,7 +540,7 @@ impl Session<'_> {
             (count, audio_tokens) =
                 a.generate(self.engine, &p.ids, input, p.sampling, p.limit, &mut emit)?;
         } else {
-            self.engine.generate(&p.ids, p.limit, |token| {
+            self.engine.generate(&p.ids, p.limit, p.sampling, |token| {
                 count += 1;
                 emit(Event::Text(token))
             })?;

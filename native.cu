@@ -349,16 +349,27 @@ extern "C" void remember(const int *ids, int n, int *seen) {
   remember_tokens<<<(n+255)/256,256,0,stream>>>(ids,n,seen);
 }
 // Sample from the same Q6-rescored shortlist as greedy decoding.
+struct TextDraws { float values[8]; };
 __global__ void sample_text_kernel(const float *scores, const int *ids, int *out,
                                    const int *seen, float penalty, float temp,
-                                   int k, float p, float draw) {
+                                   int k, float p, TextDraws draws, const int *proposals) {
+  int row = blockIdx.x;
+  scores += row * 128000;
+  ids += row * 32000;
+  out += row;
   using Sort = cub::BlockRadixSort<float,128,1,int>;
   __shared__ Sort::TempStorage tmp;
   __shared__ float prob[128];
   __shared__ int tokens[128];
   int t = threadIdx.x, id[1] = {ids[t]};
   float x = scores[t];
-  if (seen && seen[id[0]]) x = x < 0 ? x * penalty : x / penalty;
+  if (seen) {
+    // Row zero consumes the committed anchor. Later rows also see the
+    // proposed prefix, which is valid only while all earlier tokens match.
+    bool repeated = seen[id[0]];
+    for (int j = 1; j <= row; ++j) repeated |= proposals[j] == id[0];
+    if (repeated) x = x < 0 ? x * penalty : x / penalty;
+  }
   float key[1] = {x};
   Sort(tmp).SortDescending(key,id);
   tokens[t] = id[0];
@@ -373,14 +384,16 @@ __global__ void sample_text_kernel(const float *scores, const int *ids, int *out
   }
   int last = 0;
   while (last+1 < k && prob[last] < p*total) ++last;
-  float target = draw*prob[last];
+  float target = draws.values[row]*prob[last];
   int i = 0;
   while (i < last && prob[i] <= target) ++i;
   *out = tokens[i];
 }
 extern "C" void sample_text(const float *scores, const int *ids, int *out,
-                            const int *seen, float penalty, float temp, int k, float p, float draw) {
-  sample_text_kernel<<<1,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,penalty,temp,k,p,draw);
+                            const int *seen, float penalty, float temp, int k, float p,
+                            const TextDraws *draws, const int *proposals, int rows) {
+  sample_text_kernel<<<rows,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,
+                                           penalty,temp,k,p,*draws,proposals);
 }
 struct AudioTokens { unsigned ids[8]; };
 __global__ void mask_audio(float *s, AudioTokens tokens, int count) {

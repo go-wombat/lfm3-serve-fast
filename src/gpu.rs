@@ -74,7 +74,9 @@ extern "C" {
         temp: f32,
         k: i32,
         p: f32,
-        draw: f32,
+        draws: *const [f32; 8],
+        proposals: P,
+        rows: i32,
     );
     fn head(
         w: P,
@@ -684,29 +686,58 @@ impl Engine {
             self.scale.0,
             work.y.0,
             self.scores.0,
-            work.scratch.0,
+            self.decode.scratch.0,
             self.ids.0,
             self.pos.0,
             n,
             &audio::MASKED_IDS,
             mask,
         );
+    }
+    fn set_sampling(&mut self, sampling: Option<Sampling>) -> Result<()> {
+        self.cache.sampling = sampling;
+        if sampling.is_some_and(|s| s.penalty != 1.) {
+            if self.cache.seen.is_none() {
+                self.cache.seen = Some(Buf::new(128000 * 4)?);
+            }
+            self.cache.seen.as_ref().unwrap().zero()?;
+        } else {
+            self.cache.seen = None;
+        }
+        Ok(())
+    }
+    // Sample after graph replay so each step gets fresh draws and request settings.
+    unsafe fn sample(&self, scores: P, proposals: P, rows: usize) {
         if let Some(s) = self.cache.sampling {
             let seen = self.cache.seen.as_ref().map_or(null_mut(), |b| b.0);
             sample_text(
-                self.scores.0,
-                work.scratch.0,
+                scores,
+                self.decode.scratch.0,
                 self.ids.0,
                 seen,
                 s.penalty,
                 s.temperature,
                 s.top_k,
                 s.top_p,
-                rand::random(),
+                &rand::random(),
+                proposals,
+                rows as i32,
             );
         }
     }
+    fn remember_ids(&self, count: usize) {
+        if let Some(seen) = &self.cache.seen {
+            unsafe { remember(self.ids.0, count as i32, seen.0) };
+        }
+    }
+    fn upload_prompt(&self, chunk: &[u32]) -> Result<()> {
+        unsafe { check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))? }
+        self.remember_ids(chunk.len());
+        Ok(())
+    }
     fn token(&self) -> Result<u32> {
+        unsafe { self.sample(self.scores.0, null_mut(), 1) };
+        self.remember_ids(1);
         let mut id = 0;
         check(unsafe { read_id(self.ids.0, &mut id) })?;
         Ok(id)
@@ -715,12 +746,14 @@ impl Engine {
         &mut self,
         ids: &[u32],
         limit: usize,
+        sampling: Option<Sampling>,
         mut emit: impl FnMut(u32) -> Result<bool>,
     ) -> Result<()> {
         if ids.is_empty() || limit == 0 || limit > LIMIT || ids.iter().any(|&i| i >= 128000) {
             return Err("invalid tokens or limit".into());
         }
         self.prepare(ids.len() + limit - 1, ids.len())?;
+        self.set_sampling(sampling)?;
         let mut hit = None;
         let mut offset = 0;
         for (slot, checkpoint) in self.cache.checkpoints.iter_mut().enumerate() {
@@ -740,6 +773,12 @@ impl Engine {
         }
         if let Some(slot) = hit {
             self.snapshot(slot, offset, true)?;
+            // Reused KV rows still count towards the repetition penalty.
+            if self.cache.seen.is_some() {
+                for chunk in ids[..offset].chunks(CHUNK) {
+                    self.upload_prompt(chunk)?;
+                }
+            }
             unsafe { advance(self.pos.0, offset as i32) }
         } else {
             for (l, b) in self.layers.iter().zip(&self.cache.states) {
@@ -768,8 +807,8 @@ impl Engine {
                 end = tail;
             }
             let chunk = &ids[offset..end];
+            self.upload_prompt(chunk)?;
             unsafe {
-                check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
                 self.forward(
                     prompt.as_ref().unwrap_or(&self.decode),
                     chunk.len() as i32,
@@ -853,14 +892,7 @@ impl Engine {
     }
     pub fn start_audio(&mut self, length: usize, sampling: Option<Sampling>) -> Result<()> {
         self.prepare(length, length)?;
-        self.cache.sampling = sampling;
-        self.cache.seen = if sampling.is_some_and(|s| s.penalty != 1.0) {
-            let b = Buf::new(128000 * 4)?;
-            b.zero()?;
-            Some(b)
-        } else {
-            None
-        };
+        self.set_sampling(sampling)?;
         for checkpoint in &mut self.cache.checkpoints {
             checkpoint.prefix.clear();
         }
@@ -899,12 +931,9 @@ impl Engine {
                 None
             };
             let w = extra.as_ref().unwrap_or(&self.decode);
+            self.upload_prompt(chunk)?;
             unsafe {
-                check(upload(self.ids.0, chunk.as_ptr().cast(), chunk.len() * 4))?;
                 embed(self.vocab.0, self.ids.0, w.x.0, chunk.len() as i32);
-                if let Some(seen) = &self.cache.seen {
-                    remember(self.ids.0, chunk.len() as i32, seen.0);
-                }
                 for (i, &id) in chunk.iter().enumerate() {
                     if id == audio::INPUT {
                         let row = rows.next().ok_or("missing audio embeddings")?;

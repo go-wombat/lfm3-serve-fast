@@ -263,12 +263,14 @@ impl Engine {
                     embed(self.vocab.0, self.ids.0, self.decode.x.0, n as i32);
                     self.layers_forward(&self.decode, n as i32, Output::Verify)
                 })?;
+                self.sample(d.scores.0, d.ids.0.byte_add(8), n);
                 let mut out = [0u32; 8];
                 check(download(out.as_mut_ptr().cast(), self.ids.0, n * 4))?;
                 last = 1;
                 while last < n && ids[2 + last] == out[last - 1] {
                     last += 1
                 }
+                self.remember_ids(last);
                 for &id in &out[..last] {
                     if id == audio::EOS || !emit(id)? {
                         return Ok(());
