@@ -53,6 +53,7 @@ impl Reader<'_> {
 pub struct FileMap {
     data: Mmap,
     base: usize,
+    pub name: Option<String>,
     entries: HashMap<String, (Vec<usize>, u32, usize)>,
 }
 impl FileMap {
@@ -64,11 +65,14 @@ impl FileMap {
         }
         let count = r.size()?;
         let mut align = 32;
+        let mut name = None;
         for _ in 0..r.size()? {
             let key = r.string()?;
             let ty = r.u32()?;
             if key == "general.alignment" && ty == 4 {
                 align = r.u32()? as usize
+            } else if key == "general.name" && ty == 8 {
+                name = Some(r.string()?);
             } else {
                 r.skip(ty)?
             }
@@ -90,6 +94,7 @@ impl FileMap {
         Ok(Self {
             data,
             base,
+            name,
             entries,
         })
     }

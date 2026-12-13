@@ -1,6 +1,6 @@
 use super::http::{self, reply, Reply, Stream};
 use super::{
-    gpu::{Engine, LayerLoop, Sampling, LIMIT},
+    gpu::{Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13},
     Result,
 };
 use crate::audio::{self, Audio, Event};
@@ -11,7 +11,6 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-pub(super) const MODEL: &str = "lfm3-1.7b";
 pub struct Chat {
     tok: Tokenizer,
     env: Environment<'static>,
@@ -74,7 +73,9 @@ impl Chat {
         looping: Option<LayerLoop>,
         draft: Option<&Path>,
     ) -> Result<Self> {
-        let tok = Tokenizer::from_file(&root.join("tokenizer.json"))?;
+        let mut tok = Tokenizer::from_file(&root.join("tokenizer.json"))?;
+        // Voltron 1.3 ships a 384-token training cutoff. Check the full prompt below.
+        tok.set_truncation(None);
         // Build lazy BPE tables before accepting the first request.
         tok.encode("<|startoftext|><|im_start|>user\nHello<|im_end|>")?;
         let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
@@ -139,21 +140,19 @@ fn between_frames(
     }
     Ok(())
 }
-fn model(audio: bool, voltron: bool) -> (&'static str, usize) {
+fn model(audio: bool, engine: &Engine) -> (&'static str, usize) {
     if audio {
         (audio::MODEL, audio::LIMIT)
-    } else if voltron {
-        ("Akahsizrr/voltron-1.2-mini", LIMIT)
     } else {
-        (MODEL, LIMIT)
+        (engine.text_model, LIMIT)
     }
 }
 impl Session<'_> {
     fn prompt(&mut self, mut d: Value) -> Result<Prompt> {
-        let (model, context_size) = model(self.audio.is_some(), self.engine.is_voltron());
+        let (model, context_size) = model(self.audio.is_some(), self.engine);
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
-            || self.engine.is_voltron()
+            || self.engine.has_ngram_tables()
                 && d.get("temperature")
                     .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
         {
@@ -264,17 +263,19 @@ impl Session<'_> {
             .as_mut()
             .map(|a| a.input(&messages, &mut ids, speech))
             .transpose()?;
+        let remaining = context_size.saturating_sub(ids.len());
         let limit = match http::token_limit(&d) {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
-            None => 1024.min(context_size.saturating_sub(ids.len())),
+            None if model == VOLTRON_13 => remaining,
+            None => 1024.min(remaining),
         };
-        if ids.is_empty() || limit == 0 || limit > context_size.saturating_sub(ids.len()) {
+        if ids.is_empty() || limit == 0 || limit > remaining {
             return Err("invalid length or context exceeded".into());
         }
-        let sampling = if self.engine.is_voltron() {
+        let sampling = if self.engine.has_ngram_tables() {
             None
         } else {
-            sampling(&d, model == MODEL)?
+            sampling(&d, self.audio.is_none())?
         };
         let stop = match &d["stop"] {
             Value::Null => vec![],
@@ -403,7 +404,7 @@ impl Chat {
     pub fn serve(mut self, addr: &str) -> Result<()> {
         http::serve(
             addr,
-            model(self.audio.is_some(), self.engine.is_voltron()),
+            model(self.audio.is_some(), &self.engine),
             |d, tx, jobs| match d {
                 http::Input::Chat(d) => Session {
                     tok: &self.tok,
@@ -474,7 +475,7 @@ impl Session<'_> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let model = model(self.audio.is_some(), self.engine.is_voltron()).0;
+        let model = model(self.audio.is_some(), self.engine).0;
         let chunk = |choices: Value| json!({"id":id,"created":created,"model":model,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
             if let Some(w) = stream {

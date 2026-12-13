@@ -276,6 +276,7 @@ const CHUNK: usize = 1024;
 const WINDOW: usize = 256;
 const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
+pub const VOLTRON_13: &str = "Akahsizrr/voltron-1.3-mini";
 #[derive(Default)]
 struct Checkpoint {
     prefix: Vec<u32>,
@@ -335,6 +336,7 @@ impl Workspace {
     }
 }
 pub struct Engine {
+    pub(super) text_model: &'static str,
     draft: Option<DSpark>,
     adapter: Option<adapter::Adapter>,
     cache: Cache,
@@ -351,7 +353,7 @@ pub struct Engine {
     scores: Buf,
 }
 impl Engine {
-    pub fn is_voltron(&self) -> bool {
+    pub fn has_ngram_tables(&self) -> bool {
         self.voltron.is_some()
     }
     pub fn load(path: &Path, looping: Option<LayerLoop>, draft: Option<&Path>) -> Result<Self> {
@@ -418,8 +420,19 @@ impl Engine {
         } else {
             None
         };
+        let text_model = if voltron.is_some() {
+            "Akahsizrr/voltron-1.2-mini"
+        } else if f.name.as_deref() == Some(VOLTRON_13) {
+            if output.is_none() {
+                return Err("Voltron 1.3 Mini requires separate output weights".into());
+            }
+            VOLTRON_13
+        } else {
+            "lfm3-1.7b"
+        };
         check(unsafe { pack_vocabulary(output.as_ref().unwrap_or(&vocab).0, codes.0, scale.0) })?;
         Ok(Self {
+            text_model,
             draft,
             adapter,
             cache: Cache::default(),

@@ -1,20 +1,30 @@
-"""Pack Akahsizrr/voltron-1.2-mini for the Rust engine, once per checkpoint.
+"""Pack Voltron 1.2 or 1.3 Mini for the Rust engine, once per checkpoint.
 
 Run in a conversion container with PyTorch, NumPy, safetensors and llama.cpp's
 libggml-base.so on LD_LIBRARY_PATH. The inference image needs none of these.
 
-    hf download Akahsizrr/voltron-1.2-mini --revision 431f1a60399517f28948114cc4e4655f73cda537 --local-dir /weights
-    python pack-voltron.py /weights
+    hf download Akahsizrr/voltron-1.3-mini --local-dir /weights
+    python pack-voltron.py /weights --version 1.3
 
 Pass /weights/voltron.gguf as the model and /weights as the tokenizer directory.
-The six BF16 tables default to VRAM. Set VOLTRON_TABLES=ram to use host memory.
+For 1.2, omit --version and include ngram_mmap/ with its six BF16 tables.
 """
 
-import ctypes as c, struct, torch, sys
+import argparse
+import ctypes as c, struct, torch
 from pathlib import Path
 from safetensors import safe_open
 
-root = Path(sys.argv[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("root", type=Path)
+parser.add_argument("--version", choices=("1.2", "1.3"), default="1.2")
+args = parser.parse_args()
+root = args.root
+d = root / "ngram_mmap"
+banks = ()
+if args.version == "1.2":
+    meta = torch.load(d / "dense_meta.pt", weights_only=True)
+    banks = zip(meta["configs"], meta["dense_state_dicts"])
 torch.set_num_threads(3)
 quant = c.CDLL("libggml-base.so").ggml_quantize_chunk
 quant.argtypes = [
@@ -100,9 +110,7 @@ with safe_open(root / "model.safetensors", framework="pt") as f:
             }[key]
             put(name, x, 0 if x.ndim == 1 else 14)
 print("backbone", len(entries), flush=True)
-d = root / "ngram_mmap"
-meta = torch.load(d / "dense_meta.pt", weights_only=True)
-for i, (cfg, w) in enumerate(zip(meta["configs"], meta["dense_state_dicts"])):
+for i, (cfg, w) in enumerate(banks):
     a = torch.load(d / f"layer_{i}_embed.pt", mmap=True, weights_only=True)
     p = f"blk.{cfg['inject_layer']}.ngram."
     put(
@@ -134,8 +142,11 @@ for i, (cfg, w) in enumerate(zip(meta["configs"], meta["dense_state_dicts"])):
     print(p, a["table.weight"].shape, flush=True)
 arch = string("general.architecture") + struct.pack("<I", 8) + string("lfm3")
 header = (
-    struct.pack("<4sIQQ", b"GGUF", 3, len(entries), 2)
+    struct.pack("<4sIQQ", b"GGUF", 3, len(entries), 3)
     + arch
+    + string("general.name")
+    + struct.pack("<I", 8)
+    + string(f"Akahsizrr/voltron-{args.version}-mini")
     + string("voltron.padding")
     + struct.pack("<I", 8)
 )

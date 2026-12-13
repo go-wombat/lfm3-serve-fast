@@ -129,10 +129,11 @@ async fn route(
             ))
         }
         ("GET", "/v1/models") => {
+            let owner = model.0.split_once('/').map_or("LiquidAI", |(org, _)| org);
             return Ok(json_response(
                 200,
-                json!({"object":"list","data":[{"id":model.0,"object":"model","owned_by":"LiquidAI"}]}),
-            ))
+                json!({"object":"list","data":[{"id":model.0,"object":"model","owned_by":owner}]}),
+            ));
         }
         ("POST", "/v1/chat/completions") => (),
         ("POST", path @ ("/v1/audio/transcriptions/live" | "/v1/audio/chat"))
