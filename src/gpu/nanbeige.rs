@@ -20,41 +20,63 @@ extern "C" {
     fn nb_norm(x: P, add: P, w: P, out: P, n: i32);
     fn nb_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
     fn df_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
-    fn df_pack(w: P, out: P, ty: u32, rows: i32, k: i32) -> i32;
+    fn df_pack(w: P, out: P, verify4: P, ty: u32, rows: i32, k: i32) -> i32;
+    fn df_verify4(w: P, x: P, y: P, tmp: P, rows: i32, k: i32) -> i32;
     fn nb_attention(q: P, k: P, v: P, kv: P, y: P, parts: P, pos: P, cap: i32, n: i32);
     fn nb_head(w: P, x: P, scores: P, indices: P);
 }
 
 struct Matrix {
     data: Buf,
+    verify4: P,
     packed: bool,
     ty: u32,
     input: i32,
     output: i32,
 }
 impl Matrix {
-    fn load(f: &FileMap, name: &str, input: usize, output: usize, packed: bool) -> Result<Self> {
+    fn load(
+        f: &FileMap,
+        name: &str,
+        input: usize,
+        output: usize,
+        draft: Option<&DFlash>,
+    ) -> Result<Self> {
         let ty = f.tensor_type(name)?;
         if !matches!(ty, 8 | 14) || (name == "output" && ty != 8) {
             return Err(format!("expected Q8_0 or Q6_K for {name}").into());
         }
         let raw = Buf::load(f.tensor(name, &[input, output], ty)?)?;
-        let data = if packed {
-            let buf = Buf::new(raw.1)?;
-            check(unsafe { df_pack(raw.0, buf.0, ty, output as i32, input as i32) })?;
+        let mut verify4 = null_mut();
+        let data = if let Some(d) = draft {
+            // Only the transformer projections get a second layout for verification.
+            let extra = if d.verify4 && name != "output" {
+                input * output * 9 / 16
+            } else {
+                0
+            };
+            let buf = Buf::new(raw.1 + extra)?;
+            if extra != 0 {
+                verify4 = unsafe { buf.0.byte_add(raw.1) };
+            }
+            check(unsafe { df_pack(raw.0, buf.0, verify4, ty, output as i32, input as i32) })?;
             buf
         } else {
             raw
         };
         Ok(Self {
             data,
-            packed,
+            verify4,
+            packed: draft.is_some(),
             ty,
             input: input as i32,
             output: output as i32,
         })
     }
-    unsafe fn apply(&self, x: P, y: P, tmp: P, n: i32) -> Result<()> {
+    unsafe fn apply(&self, x: P, y: P, tmp: P, n: i32, verify: bool) -> Result<()> {
+        if verify && !self.verify4.is_null() {
+            return check(df_verify4(self.verify4, x, y, tmp, self.output, self.input));
+        }
         let run = if self.packed { df_linear } else { nb_linear };
         check(run(
             self.data.0,
@@ -114,13 +136,14 @@ impl Nanbeige {
         }
         check(unsafe { init() })?;
         let embeddings = Buf::load(f.tensor("token_embd", &[HIDDEN, VOCAB], 8)?)?;
-        let packed = dflash.is_some();
-        let width = if packed { 8 } else { 1 };
-        let head = Matrix::load(f, "output", HIDDEN, VOCAB, packed)?.data;
+        let draft = dflash.map(DFlash::load).transpose()?;
+        let width = if draft.is_some() { 8 } else { 1 };
+        let head = Matrix::load(f, "output", HIDDEN, VOCAB, draft.as_ref())?.data;
         let mut blocks = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
-            let matrix =
-                |name, k, rows| Matrix::load(f, &format!("blk.{i}.{name}"), k, rows, packed);
+            let matrix = |name, k, rows| {
+                Matrix::load(f, &format!("blk.{i}.{name}"), k, rows, draft.as_ref())
+            };
             let norm = |name| Buf::load(f.tensor(&format!("blk.{i}.{name}"), &[HIDDEN], 0)?);
             blocks.push(Block {
                 attn_norm: norm("attn_norm")?,
@@ -140,7 +163,7 @@ impl Nanbeige {
         let rows = |width| Buf::new(CHUNK * width * 2);
         Ok(Self {
             graph: None,
-            draft: dflash.map(DFlash::load).transpose()?,
+            draft,
             blocks,
             cache,
             embeddings,
@@ -176,6 +199,7 @@ impl Nanbeige {
     unsafe fn forward(&self, n: i32, predict: bool) -> Result<()> {
         let (x, y, delta) = (self.x.0, self.normalized.0, self.residual.0);
         let (a, b, k, v, tmp) = (self.a.0, self.b.0, self.k.0, self.v.0, self.scratch.0);
+        let verify = n == 8 && !predict;
         nb_embed(self.embeddings.0, self.ids.0, x, n);
         // Share all 22 blocks, but keep independent K/V planes for each pass.
         for (pass_id, pass) in self.cache.chunks_exact(LAYERS).enumerate() {
@@ -185,16 +209,16 @@ impl Nanbeige {
                 if let Some(d) = &self.draft {
                     d.tap(pass_id * LAYERS + index, x, n);
                 }
-                layer.q.apply(y, a, tmp, n)?;
-                layer.k.apply(y, k, tmp, n)?;
-                layer.v.apply(y, v, tmp, n)?;
+                layer.q.apply(y, a, tmp, n, verify)?;
+                layer.k.apply(y, k, tmp, n, verify)?;
+                layer.v.apply(y, v, tmp, n, verify)?;
                 nb_attention(a, k, v, kv.0, b, tmp, self.pos.0, CAPACITY as i32, n);
-                layer.out.apply(b, delta, tmp, n)?;
+                layer.out.apply(b, delta, tmp, n, verify)?;
                 nb_norm(x, delta, layer.ffn_norm.0, y, n);
-                layer.gate.apply(y, a, tmp, n)?;
-                layer.up.apply(y, b, tmp, n)?;
+                layer.gate.apply(y, a, tmp, n, verify)?;
+                layer.up.apply(y, b, tmp, n, verify)?;
                 silu(a, b, n * FF as i32);
-                layer.down.apply(a, delta, tmp, n)?;
+                layer.down.apply(a, delta, tmp, n, verify)?;
                 add = delta;
             }
             nb_norm(x, delta, self.norm.0, x, n);

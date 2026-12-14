@@ -46,6 +46,7 @@ extern "C" {
 }
 
 pub(super) struct DFlash {
+    pub(super) verify4: bool,
     _weights: Vec<Buf>,
     ptr: Vec<P>,
     kv: Vec<Buf>,
@@ -60,6 +61,12 @@ impl DFlash {
     pub(super) fn load(path: &Path) -> Result<Self> {
         let f = Weights::open(path)?;
         let mode = unsafe { df_config() };
+        let verify4 = match std::env::var("NANBEIGE_VERIFY").as_deref() {
+            Err(_) | Ok("q6") => false,
+            Ok("nvfp4") if mode == 1 => true,
+            Ok("nvfp4") => return Err("NVFP4 verification requires SM120a kernels".into()),
+            _ => return Err("NANBEIGE_VERIFY expects q6 or nvfp4".into()),
+        };
         let format = match mode {
             1 => "NVFP4",
             0 => "FP8",
@@ -119,8 +126,13 @@ impl DFlash {
         let kv = (0..5)
             .map(|_| Buf::virtual_kv(CAPACITY * 2 * KV * 2))
             .collect::<Result<_>>()?;
-        eprintln!("Nanbeige DFlash2 ({format}) enabled: {}", path.display());
+        let target = if verify4 { "NVFP4" } else { "Q6_K" };
+        eprintln!(
+            "Nanbeige DFlash2 ({format} draft, {target} verification): {}",
+            path.display()
+        );
         Ok(Self {
+            verify4,
             ptr: weights.iter().map(|w| w.0).collect(),
             _weights: weights,
             kv,

@@ -47,12 +47,67 @@ __global__ void pack(const U *src, unsigned *packed, int k) {
   }
 }
 
-extern "C" int df_pack(const U *src, unsigned *packed, int type, int rows, int k) {
+// Fit one E4M3 scale per 16 weights at load time. Test adjacent scales
+// around max/6 through max/4, keeping the lowest reconstruction error.
+__global__ void fit4(const U *src, unsigned *out, int type, int rows, int k) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int i = blockIdx.x * 256 + threadIdx.x;
+  float v[16], peak = 0;
+  for (int j = 0; j < 16; ++j) {
+    int idx = i * 16 + j;
+    v[j] = float(type == 14 ? q6(src, idx) : q8(src, idx));
+    peak = fmaxf(peak, fabsf(v[j]));
+  }
+  // Match the weight gain and tile layout used by spark::mul4.
+  spark::F8 base = spark::F8(fmaxf(peak * (512.f / 6.f), .001953125f));
+  float best = INFINITY;
+  unsigned bits[2] = {};
+  U scale = 0;
+#pragma unroll 1
+  for (int offset = -2; offset <= 6; ++offset) {
+    spark::F8 s;
+    s.__x = max(1, min(126, int(base.__x) + offset));
+    float inv = 512.f / float(s), error = 0;
+    unsigned codes[2] = {};
+    for (int j = 0; j < 8; ++j) {
+      __nv_fp4x2_e2m1 q(make_float2(v[2 * j] * inv, v[2 * j + 1] * inv));
+      float2 f = static_cast<float2>(q);
+      float a = f.x * (float(s) / 512.f) - v[2 * j];
+      float b = f.y * (float(s) / 512.f) - v[2 * j + 1];
+      error += a * a + b * b;
+      codes[j / 4] |= unsigned(q.__x) << (8 * (j % 4));
+    }
+    if (error < best) {
+      best = error;
+      scale = s.__x;
+      bits[0] = codes[0];
+      bits[1] = codes[1];
+    }
+  }
+  int row = i / (k / 16), col = i % (k / 16);
+  int tile = (row / 16) * (k / 64) + col / 4;
+  reinterpret_cast<U *>(out + rows * k / 8)[tile * 64 + row % 16 * 4 + col % 4] = scale;
+  int addr = tile * 128 + col % 4 / 2 * 64 + row % 16 / 8 * 32 + row % 8 * 4 + col % 2 * 2;
+  out[addr] = bits[0];
+  out[addr + 1] = bits[1];
+#endif
+}
+
+extern "C" int df_pack(const U *src, unsigned *packed, unsigned *verify4,
+                       int type, int rows, int k) {
+  if (verify4)
+    fit4<<<rows * k / 4096, 256, 0, stream>>>(src, verify4, type, rows, k);
   if (type == 14)
     pack<true><<<rows * k / 4096, 256, 0, stream>>>(src, packed, k);
   else
     pack<false><<<rows * k / 4096, 256, 0, stream>>>(src, packed, k);
   return cudaStreamSynchronize(stream);
+}
+
+extern "C" int df_verify4(const unsigned *w, const B *x, B *y, unsigned *tmp, int rows, int k) {
+  spark::pack4<false><<<8 * k / 2048, 128, 0, stream>>>(x, tmp, 8, k);
+  spark::mul4<<<rows / 16, 256, 0, stream>>>(w, tmp, y, rows, k, 8);
+  return cudaPeekAtLastError();
 }
 
 // Reconstruct the original BF16 operands without requantizing the target.
