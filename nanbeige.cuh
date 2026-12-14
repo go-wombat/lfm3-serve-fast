@@ -105,14 +105,36 @@ extern "C" int nb_linear(const U *w, int type, const B *x, B *y, B *tmp,
     unpack<false><<<rows * k / 256, 256, 0, stream>>>(w, tmp);
   return audio_mm(tmp, x, y, rows, k, n);
 }
+// One warp merges the 16 partials for a single position and query head.
+__global__ void merge16(const float *parts, B *out) {
+  int head = blockIdx.x, lane = threadIdx.x;
+  const float *base = parts + head * 16 * 130;
+  float m = lane < 16 ? base[lane * 130 + 128] : -INFINITY;
+  float peak = m;
+#pragma unroll
+  for (int d = 8; d; d /= 2)
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+  float weight = lane < 16 ? __expf(m - peak) : 0.f;
+  float z = warp_sum(lane < 16 ? weight * base[lane * 130 + 129] : 0.f);
+  float acc[4] = {};
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    float w = __shfl_sync(0xffffffff, weight, i);
+    for (int j = 0; j < 4; ++j)
+      acc[j] += w * base[i * 130 + lane + 32 * j];
+  }
+  for (int j = 0; j < 4; ++j)
+    out[head * 128 + lane + 32 * j] = B(acc[j] / z);
+}
+
 template <bool full>
 static void block_attention(const B *q, const B *kv, B *out, float *parts,
                             const int *pos, int cap) {
-  // Eight positions and two neighboring heads reuse each KV tile.
+  // Three warps share the same KV tile across all six query heads.
   constexpr int splits = 16;
-  text_flash<32, full, 48, 8, false><<<dim3(24, 1, splits), 32, 0, stream>>>(
+  text_flash<32, full, 48, 8, false><<<dim3(8, 1, splits), 96, 0, stream>>>(
       q, kv, nullptr, pos, false, nullptr, 8, cap, parts);
-  merge<48, false><<<dim3(48, 8), 256, 0, stream>>>(parts, nullptr, out, splits);
+  merge16<<<48 * 8, 32, 0, stream>>>(parts, out);
 }
 extern "C" void nb_attention(B *q, const B *k, const B *v, B *kv, B *y,
                              float *parts, const int *pos, int cap, int n) {

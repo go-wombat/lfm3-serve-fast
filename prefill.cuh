@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(128)
       row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
   if constexpr (split) {
     constexpr int group = nq / nk == 6 ? 2 : 4;
-    h = blockIdx.x * group + g % group;
+    h = (blockIdx.x * (blockDim.x / 32) + warp) * group + g % group;
     kv = h / (nq / nk);
     base = blockIdx.y * (16 / group);
     row[0] = base + g / group;
