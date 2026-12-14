@@ -838,13 +838,13 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
 // Schedule neighboring tokens on the same KV partition for L2 reuse.
 // A long-context warp loads each KV row once for four query heads.
 // Short windows use one head per warp to keep more warps active.
-template <int heads, bool full_block = false>
+template <int heads, bool full_block = false, int nq = 16, int nk = 4>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
   int h = (blockIdx.x * 4 + threadIdx.x / 32) * heads, l = threadIdx.x % 32,
       p = *pos + (full_block ? gridDim.y - 1 : blockIdx.y);
-  q += blockIdx.y * 2048;
-  parts += blockIdx.y * 16 * splits * 130;
+  q += blockIdx.y * nq * 128;
+  parts += blockIdx.y * nq * splits * 130;
   float x[heads][4], a[heads][4] = {}, m[heads], z[heads] = {};
   for (int t = 0; t < heads; t++) {
     m[t] = -INFINITY;
@@ -853,11 +853,11 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
   }
   int first = local ? max(0, p - 255) : 0;
   for (int i = first + int(blockIdx.z); i <= p; i += splits) {
-    const B *k = kv + (local ? i % cap : i) * 512 + h / 4 * 128 + l;
+    const B *k = kv + (local ? i % cap : i) * (nk * 128) + h / (nq / nk) * 128 + l;
     float key[4], value[4];
     for (int j = 0; j < 4; j++) {
       key[j] = float(k[32 * j]);
-      value[j] = float(k[cap * 512 + 32 * j]);
+      value[j] = float(k[cap * (nk * 128) + 32 * j]);
     }
 #pragma unroll
     for (int t = 0; t < heads; t++) {
@@ -883,13 +883,13 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
       r[l + 32 * j] = a[t][j];
   }
 }
+template <int nq = 16, bool gated = true>
 __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
   // Compute each partition weight once and reuse it for all 128 channels.
   __shared__ float weights[256], peak[256];
   int h = blockIdx.x, j = threadIdx.x;
-  parts += blockIdx.y * 16 * splits * 130;
-  gate += blockIdx.y * 16;
-  y += blockIdx.y * 2048;
+  parts += blockIdx.y * nq * splits * 130;
+  y += blockIdx.y * nq * 128;
   const float *base = parts + h * splits * 130;
   float m = j < splits ? base[j * 130 + 128] : -INFINITY;
   peak[j] = m;
@@ -906,7 +906,10 @@ __global__ void merge(const float *parts, const B *gate, B *y, int splits) {
     float a = 0;
     for (int i = 0; i < splits; i++)
       a += weights[i] * base[i * 130 + j];
-    y[h * 128 + j] = B(a / z) * B(1.f / (1.f + expf(-float(gate[h]))));
+    B value = B(a / z);
+    if constexpr (gated)
+      value = value * B(1.f / (1.f + expf(-float(gate[blockIdx.y * nq + h]))));
+    y[h * 128 + j] = value;
   }
 }
 
@@ -930,7 +933,7 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   else
     attend<1><<<dim3(4, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    local, splits);
-  merge<<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits);
+  merge<><<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits);
 }
 
 // Only the bridge uses a difference as input.
@@ -1411,3 +1414,4 @@ extern "C" void enc_attention(B *q,B *k,B *v,const B *qw,const B *kw,B *out,int 
 
 #include "draft.cuh"
 #include "voltron.cuh"
+#include "nanbeige.cuh"

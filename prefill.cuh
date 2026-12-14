@@ -45,13 +45,13 @@ __device__ __forceinline__ int kv_index(int row, int col) {
 
 // Prefill uses 64 positions for one head. Split verification shares each
 // KV tile across four positions and four heads. The draft sees its full block.
-template <int T, bool full = false>
+template <int T, bool full = false, int nq = 16, int nk = 4, bool gated = true>
 __global__ void __launch_bounds__(128)
     text_flash(const B *x, const B *cache, const B *gates, const int *pos,
                bool sliding, B *out, int m, int cap, float *parts = nullptr) {
   constexpr bool split = T == 32;
   __shared__ __align__(16) B ks[T * 128], vs[T * 128];
-  int h = blockIdx.y, kv = h / 4, warp = threadIdx.x / 32,
+  int h = blockIdx.y, kv = h / (nq / nk), warp = threadIdx.x / 32,
       lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   int start = *pos;
   int base = blockIdx.x * 64,
@@ -69,8 +69,8 @@ __global__ void __launch_bounds__(128)
   for (int j = 0; j < 8; ++j) {
     int col = h * 128 + 16 * j + 2 * t;
     for (int i = 0; i < 2; ++i) {
-      q[j][i] = row[i] < m ? words[(row[i] * 2048 + col) / 2] : 0;
-      q[j][i + 2] = row[i] < m ? words[(row[i] * 2048 + col + 8) / 2] : 0;
+      q[j][i] = row[i] < m ? words[(row[i] * nq * 128 + col) / 2] : 0;
+      q[j][i + 2] = row[i] < m ? words[(row[i] * nq * 128 + col + 8) / 2] : 0;
     }
   }
   int from = sliding ? max(0, start + base - 255) : 0,
@@ -88,7 +88,7 @@ __global__ void __launch_bounds__(128)
     for (int i = threadIdx.x; i < T * 16; i += blockDim.x) {
       int r = i / 16, c = i % 16 * 8, key = key0 + r;
       copy16(tile + kv_index(r, c),
-             cache + (split ? min(key, to - 1) : min(key, to - 1) % cap) * 512 +
+             cache + (split ? min(key, to - 1) : min(key, to - 1) % cap) * (nk * 128) +
                  col + kv * 128 + c,
              key < to);
     }
@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(128)
   for (int key0 = from; key0 < to; key0 += T) {
     // Finish reading the previous V before replacing it.
     __syncthreads();
-    load(vs, key0, cap * 512);
+    load(vs, key0, cap * (nk * 128));
     asm volatile("cp.async.wait_group 1;");
     __syncthreads();
     float s[T / 8][4] = {}; // scores for keys 8b..8b+7: rows g (0, 1) and g + 8
@@ -189,11 +189,13 @@ __global__ void __launch_bounds__(128)
       }
       continue;
     }
-    float gate = float(B(1.f / (1.f + expf(-float(gates[row[i] * 16 + h])))));
+    float gate = 1.f;
+    if constexpr (gated)
+      gate = float(B(1.f / (1.f + expf(-float(gates[row[i] * nq + h])))));
     float total = sum[i] > 0 ? sum[i] : 1.f; // rows that see no key stay zero
     for (int d = 0; d < 16; ++d) {
       int col = h * 128 + 8 * d + 2 * t;
-      *reinterpret_cast<__nv_bfloat162 *>(out + row[i] * 2048 + col) =
+      *reinterpret_cast<__nv_bfloat162 *>(out + row[i] * nq * 128 + col) =
           __floats2bfloat162_rn(float(B(o[d][2 * i] / total)) * gate,
                                 float(B(o[d][2 * i + 1] / total)) * gate);
     }

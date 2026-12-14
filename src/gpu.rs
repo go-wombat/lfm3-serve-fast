@@ -1,5 +1,6 @@
 mod adapter;
 mod dspark;
+pub mod nanbeige;
 mod voltron;
 use dspark::DSpark;
 mod codec;
@@ -127,10 +128,13 @@ impl Buf {
         Ok(Self(p, bytes, Some([0; 2])))
     }
     fn resize_kv(&mut self, rows: usize) -> Result<()> {
+        self.resize_kv_bytes(rows * 1024)
+    }
+    fn resize_kv_bytes(&mut self, bytes: usize) -> Result<()> {
         let Some(mapped) = &mut self.2 else {
             return Ok(());
         };
-        let need = rows.div_ceil(PAGE_ROWS);
+        let need = bytes.div_ceil(PAGE);
         for (plane, count) in mapped.iter_mut().enumerate() {
             let base = unsafe { self.0.byte_add(plane * self.1 / 2) };
             while *count < need {
@@ -356,16 +360,15 @@ impl Engine {
     pub fn has_ngram_tables(&self) -> bool {
         self.voltron.is_some()
     }
-    pub fn load(path: &Path, looping: Option<LayerLoop>, draft: Option<&Path>) -> Result<Self> {
+    pub fn load(f: &FileMap, looping: Option<LayerLoop>, draft: Option<&Path>) -> Result<Self> {
         check(unsafe { init() })?;
-        let f = FileMap::open(path)?;
         let mut layers = Vec::with_capacity(24);
         for i in 0..24 {
             let scale = looping
                 .as_ref()
                 .filter(|cfg| (cfg.start..=cfg.end).contains(&i))
                 .map_or(1.0, |cfg| cfg.scale);
-            layers.push(Rc::new(Layer::load(&f, i, scale)?));
+            layers.push(Rc::new(Layer::load(f, i, scale)?));
         }
         let adapter = looping
             .as_ref()
@@ -416,7 +419,7 @@ impl Engine {
             if output.is_none() || looping.is_some() {
                 return Err("Voltron requires its output weights and standard layer order".into());
             }
-            Some(voltron::Voltron::load(&f)?)
+            Some(voltron::Voltron::load(f)?)
         } else {
             None
         };

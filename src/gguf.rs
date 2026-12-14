@@ -53,6 +53,7 @@ impl Reader<'_> {
 pub struct FileMap {
     data: Mmap,
     base: usize,
+    pub architecture: Option<String>,
     pub name: Option<String>,
     entries: HashMap<String, (Vec<usize>, u32, usize)>,
 }
@@ -66,6 +67,7 @@ impl FileMap {
         let count = r.size()?;
         let mut align = 32;
         let mut name = None;
+        let mut architecture = None;
         for _ in 0..r.size()? {
             let key = r.string()?;
             let ty = r.u32()?;
@@ -73,6 +75,8 @@ impl FileMap {
                 align = r.u32()? as usize
             } else if key == "general.name" && ty == 8 {
                 name = Some(r.string()?);
+            } else if key == "general.architecture" && ty == 8 {
+                architecture = Some(r.string()?);
             } else {
                 r.skip(ty)?
             }
@@ -94,12 +98,19 @@ impl FileMap {
         Ok(Self {
             data,
             base,
+            architecture,
             name,
             entries,
         })
     }
     pub fn has(&self, name: &str) -> bool {
         self.entries.contains_key(&format!("{name}.weight"))
+    }
+    pub fn tensor_type(&self, name: &str) -> Result<u32> {
+        self.entries
+            .get(&format!("{name}.weight"))
+            .map(|entry| entry.1)
+            .ok_or_else(|| format!("missing {name}").into())
     }
     pub fn tensor(&self, name: &str, shape: &[usize], ty: u32) -> Result<&[u8]> {
         let (dims, t, off) = self
@@ -113,6 +124,7 @@ impl FileMap {
         let bytes = match ty {
             0 => 4 * n,
             2 => 18 * (n / 32),
+            8 => 34 * (n / 32),
             14 => 210 * (n / 256),
             27 => 8 * n,
             30 => 2 * n,

@@ -1,6 +1,10 @@
 use super::http::{self, reply, Reply, Stream};
 use super::{
-    gpu::{Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13},
+    gguf::FileMap,
+    gpu::{
+        nanbeige::{self, Nanbeige},
+        Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13,
+    },
     Result,
 };
 use crate::audio::{self, Audio, Event};
@@ -11,13 +15,25 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+enum Backend<L = Engine, N = Nanbeige> {
+    Lfm(L),
+    Nanbeige(N),
+}
+impl Backend {
+    fn borrow(&mut self) -> Backend<&mut Engine, &mut Nanbeige> {
+        match self {
+            Self::Lfm(e) => Backend::Lfm(e),
+            Self::Nanbeige(e) => Backend::Nanbeige(e),
+        }
+    }
+}
 pub struct Chat {
     tok: Tokenizer,
     env: Environment<'static>,
-    engine: Engine,
+    engine: Backend,
     audio: Option<Audio>,
 }
-fn sampling(d: &Value, lfm3_text: bool) -> Result<Option<Sampling>> {
+fn sampling(d: &Value, model: &str, tools: bool) -> Result<Option<Sampling>> {
     let number = |key: &str, default: f32| -> Result<f32> {
         if d[key].is_null() {
             return Ok(default);
@@ -26,12 +42,27 @@ fn sampling(d: &Value, lfm3_text: bool) -> Result<Option<Sampling>> {
             .as_f64()
             .ok_or("expected numeric sampling parameter")? as f32)
     };
-    let temperature = number("temperature", if lfm3_text { 0.1 } else { 0. })?;
-    let top_p = number("top_p", 1.)?;
+    let nanbeige = model == nanbeige::MODEL;
+    let temperature = number(
+        "temperature",
+        match model {
+            nanbeige::MODEL if tools => 1.,
+            nanbeige::MODEL => 0.6,
+            audio::MODEL => 0.,
+            _ => 0.1,
+        },
+    )?;
+    let top_p = number("top_p", if nanbeige { 0.95 } else { 1. })?;
     // Explicit temperature zero keeps the original unpenalized greedy path.
-    let general = lfm3_text && temperature > 0.;
+    let general = !nanbeige && model != audio::MODEL && temperature > 0.;
     let penalty = number("repetition_penalty", if general { 1.1 } else { 1. })?;
-    let default_k = if general { 50 } else { 0 };
+    let default_k = if nanbeige {
+        20
+    } else if general {
+        50
+    } else {
+        0
+    };
     let k = if d["top_k"].is_null() {
         default_k
     } else {
@@ -73,14 +104,43 @@ impl Chat {
         looping: Option<LayerLoop>,
         draft: Option<&Path>,
     ) -> Result<Self> {
-        let mut tok = Tokenizer::from_file(&root.join("tokenizer.json"))?;
+        let weights = FileMap::open(model)?;
+        let nanbeige = weights.architecture.as_deref() == Some("nanbeige");
+        if nanbeige && (draft.is_some() || looping.is_some()) {
+            return Err("DSpark and layer overrides require LFM3 weights".into());
+        }
+        let tokenizer = root.join("tokenizer.json");
+        let mut tok = if nanbeige {
+            let mut cfg: Value = serde_json::from_slice(&std::fs::read(tokenizer)?)?;
+            if cfg["pre_tokenizer"]
+                != json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false})
+            {
+                return Err("expected the Nanbeige4.3-3B tokenizer".into());
+            }
+            // Metaspace(first, split=false) only replaces spaces here. The template
+            // always starts with the special token <|im_start|> at offset zero.
+            cfg["pre_tokenizer"] = Value::Null;
+            cfg["normalizer"] = json!({"type":"Replace","pattern":{"String":" "},"content":"▁"});
+            Tokenizer::from_json(cfg)?
+        } else {
+            Tokenizer::from_file(&tokenizer)?
+        };
         // Voltron 1.3 ships a 384-token training cutoff. Check the full prompt below.
         tok.set_truncation(None);
         // Build lazy BPE tables before accepting the first request.
         tok.encode("<|startoftext|><|im_start|>user\nHello<|im_end|>")?;
-        let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
-            .replace("{%- generation -%}", "")
-            .replace("{%- endgeneration -%}", "");
+        let template = if nanbeige {
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(root.join("tokenizer_config.json"))?)?;
+            config["chat_template"]
+                .as_str()
+                .ok_or("missing Nanbeige chat template")?
+                .to_owned()
+        } else {
+            std::fs::read_to_string(root.join("chat_template.jinja"))?
+                .replace("{%- generation -%}", "")
+                .replace("{%- endgeneration -%}", "")
+        };
         let mut env = Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function(
@@ -94,7 +154,8 @@ impl Chat {
         );
         env.add_template_owned("chat", template)?;
         Ok(Self {
-            audio: if root.join("config.json").exists()
+            audio: if !nanbeige
+                && root.join("config.json").exists()
                 && serde_json::from_slice::<Value>(&std::fs::read(root.join("config.json"))?)?
                     ["model_type"]
                     == "lfm3_audio"
@@ -108,14 +169,18 @@ impl Chat {
             },
             tok,
             env,
-            engine: Engine::load(model, looping, draft)?,
+            engine: if nanbeige {
+                Backend::Nanbeige(Nanbeige::load(&weights)?)
+            } else {
+                Backend::Lfm(Engine::load(&weights, looping, draft)?)
+            },
         })
     }
 }
 struct Session<'a> {
     tok: &'a Tokenizer,
     env: &'a Environment<'static>,
-    engine: &'a mut Engine,
+    engine: Backend<&'a mut Engine, &'a mut Nanbeige>,
     audio: Option<&'a mut Audio>,
     jobs: Option<&'a mut http::Jobs>,
 }
@@ -131,7 +196,7 @@ fn between_frames(
             Session {
                 tok,
                 env,
-                engine,
+                engine: Backend::Lfm(engine),
                 audio: Some(audio),
                 jobs: None,
             }
@@ -140,19 +205,20 @@ fn between_frames(
     }
     Ok(())
 }
-fn model(audio: bool, engine: &Engine) -> (&'static str, usize) {
-    if audio {
-        (audio::MODEL, audio::LIMIT)
-    } else {
-        (engine.text_model, LIMIT)
+fn model(audio: bool, engine: &Backend<&mut Engine, &mut Nanbeige>) -> (&'static str, usize) {
+    match engine {
+        Backend::Nanbeige(_) => (nanbeige::MODEL, nanbeige::CONTEXT),
+        Backend::Lfm(_) if audio => (audio::MODEL, audio::LIMIT),
+        Backend::Lfm(e) => (e.text_model, LIMIT),
     }
 }
 impl Session<'_> {
     fn prompt(&mut self, mut d: Value) -> Result<Prompt> {
-        let (model, context_size) = model(self.audio.is_some(), self.engine);
+        let (model, context_size) = model(self.audio.is_some(), &self.engine);
+        let ngrams = matches!(&self.engine, Backend::Lfm(e) if e.has_ngram_tables());
         if d.get("model")
             .is_some_and(|m| m != model && !(self.audio.is_some() && m == "LiquidAI/LFM3-Audio-2B"))
-            || self.engine.has_ngram_tables()
+            || ngrams
                 && d.get("temperature")
                     .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.))
         {
@@ -256,7 +322,17 @@ impl Session<'_> {
         } else if self.audio.is_some() && think {
             marker = "<think>";
         }
-        let text=self.env.get_template("chat")?.render(context!{messages=>Serde(&messages),tools=>Serde(&tools),bos_token=>"<|startoftext|>",add_generation_prompt=>true,enable_thinking=>think})?+&prefix+marker;
+        let mut args = context! {
+            messages=>Serde(&messages), tools=>Serde(&tools), bos_token=>"<|startoftext|>",
+            add_generation_prompt=>true, enable_thinking=>think
+        };
+        if model == nanbeige::MODEL {
+            let preserve = d["chat_template_kwargs"]["preserve_thinking"]
+                .as_bool()
+                .unwrap_or(!tools.is_empty());
+            args = context! { preserve_thinking=>preserve, ..args };
+        }
+        let text = self.env.get_template("chat")?.render(args)? + &prefix + marker;
         let mut ids = self.tok.encode(&text)?;
         let audio = self
             .audio
@@ -266,16 +342,16 @@ impl Session<'_> {
         let remaining = context_size.saturating_sub(ids.len());
         let limit = match http::token_limit(&d) {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
-            None if model == VOLTRON_13 => remaining,
+            None if model == VOLTRON_13 || model == nanbeige::MODEL => remaining,
             None => 1024.min(remaining),
         };
         if ids.is_empty() || limit == 0 || limit > remaining {
             return Err("invalid length or context exceeded".into());
         }
-        let sampling = if self.engine.has_ngram_tables() {
+        let sampling = if ngrams {
             None
         } else {
-            sampling(&d, self.audio.is_none())?
+            sampling(&d, model, !tools.is_empty())?
         };
         let stop = match &d["stop"] {
             Value::Null => vec![],
@@ -404,21 +480,24 @@ impl Chat {
     pub fn serve(mut self, addr: &str) -> Result<()> {
         http::serve(
             addr,
-            model(self.audio.is_some(), &self.engine),
+            model(self.audio.is_some(), &self.engine.borrow()),
             |d, tx, jobs| match d {
                 http::Input::Chat(d) => Session {
                     tok: &self.tok,
                     env: &self.env,
-                    engine: &mut self.engine,
+                    engine: self.engine.borrow(),
                     audio: self.audio.as_mut(),
                     jobs: Some(jobs),
                 }
                 .handle(d, tx),
                 http::Input::Live(rx, voice) => {
+                    let Backend::Lfm(engine) = &mut self.engine else {
+                        return Err("audio unavailable".into());
+                    };
                     let stream = Stream::start(tx)?;
                     let mut decoder = DecodeStream::new(Vec::new(), false);
                     let result = self.audio.as_mut().ok_or("audio unavailable")?.live(
-                        &mut self.engine,
+                        engine,
                         &self.tok,
                         rx,
                         voice,
@@ -475,7 +554,7 @@ impl Session<'_> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let id = format!("chatcmpl-{}", now.as_nanos());
         let created = now.as_secs();
-        let model = model(self.audio.is_some(), self.engine).0;
+        let model = model(self.audio.is_some(), &self.engine).0;
         let chunk = |choices: Value| json!({"id":id,"created":created,"model":model,"object":"chat.completion.chunk","choices":choices});
         let mut send = |delta: Value| -> Result<()> {
             if let Some(w) = stream {
@@ -537,14 +616,20 @@ impl Session<'_> {
             }
             Ok(!stopped)
         };
-        if let (Some(a), Some(input)) = (&mut self.audio, &p.audio) {
+        if let (Backend::Lfm(engine), Some(a), Some(input)) =
+            (&mut self.engine, &mut self.audio, &p.audio)
+        {
             (count, audio_tokens) =
-                a.generate(self.engine, &p.ids, input, p.sampling, p.limit, &mut emit)?;
+                a.generate(engine, &p.ids, input, p.sampling, p.limit, &mut emit)?;
         } else {
-            self.engine.generate(&p.ids, p.limit, p.sampling, |token| {
+            let next = |token| {
                 count += 1;
                 emit(Event::Text(token))
-            })?;
+            };
+            match &mut self.engine {
+                Backend::Lfm(e) => e.generate(&p.ids, p.limit, p.sampling, next)?,
+                Backend::Nanbeige(e) => e.generate(&p.ids, p.limit, p.sampling, next)?,
+            }
         }
         out.feed(&held, true, &p, &id, &mut send)?;
         let finish = if !out.calls.is_empty() {
