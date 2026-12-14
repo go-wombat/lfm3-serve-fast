@@ -165,13 +165,33 @@ __global__ void expand(const uint4 *packed, unsigned *out, int k) {
       out[((row + b % 2 * 8) * k + col + j * 16 + b / 2 * 8) / 2] = a[j][b];
 }
 
+struct ActiveTiles {
+  int until[vocab / 16], step;
+};
+
+// Use the same split-K order for a full projection and individual Q8 candidates.
+template <bool six>
+__device__ __forceinline__ void partial(const uint4 *packed, const B *x, float *c,
+                                         int tiles, int group, int k) {
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const unsigned *in = (const unsigned *)(x + lane % 4 * 2);
+#pragma unroll 1
+  for (int j = warp; j < k / 32; j += 8) {
+    unsigned a[2][4];
+    fragment<six>(packed, tiles * k, group * k + j * 32 + lane, a);
+    mma16816(c, a[0], in[j * 16], in[j * 16 + 4]);
+    mma16816(c, a[1], in[j * 16 + 8], in[j * 16 + 12]);
+  }
+}
+
 template <bool six, bool draft = false, typename T>
 __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
-                     const int *active = nullptr) {
+                     const ActiveTiles *active = nullptr) {
   if constexpr (draft) {
     // Keep common pieces and the tokenizer tail, plus recent target candidates.
     constexpr int keep = 16384 / 16;
-    if (blockIdx.x >= keep && blockIdx.x < vocab / 16 - keep && !active[blockIdx.x]) {
+    if (blockIdx.x >= keep && blockIdx.x < vocab / 16 - keep &&
+        active->until[blockIdx.x] <= active->step) {
       if (threadIdx.x < 128)
         y[threadIdx.x / 16 * vocab + blockIdx.x * 16 + threadIdx.x % 16] = T(-INFINITY);
       return;
@@ -180,15 +200,7 @@ __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
   float c[4] = {};
-  const unsigned *in = (const unsigned *)(x + (g % n) * k + t * 2);
-  // Keep only one dequantized fragment live in each verification warp.
-#pragma unroll 1
-  for (int j = warp; j < k / 32; j += 8) {
-    unsigned a[2][4];
-    fragment<six>(packed, gridDim.x * k, blockIdx.x * k + j * 32 + lane, a);
-    mma16816(c, a[0], in[j * 16], in[j * 16 + 4]);
-    mma16816(c, a[1], in[j * 16 + 8], in[j * 16 + 12]);
-  }
+  partial<six>(packed, x + (g % n) * k, c, gridDim.x, blockIdx.x, k);
   __shared__ float4 sums[8][32];
   sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
   __syncthreads();
@@ -274,7 +286,7 @@ struct Work {
   B x[8 * hidden], u[8 * hidden], q[8 * 6144], delta[8 * 768];
   B a[8 * 10752], b[8 * 10752];
   float parts[8 * 48 * 16 * 130];
-  int active[vocab / 16];
+  ActiveTiles active;
 };
 struct Choice { int token; float value; };
 struct Predictions {
@@ -286,18 +298,45 @@ struct Request {
   float temperature, draws[7];
 };
 
-__global__ void collect(Predictions *p, const float *scores, const int *indices, int *active) {
+__global__ void collect(Predictions *p, const float *scores, const int *indices, ActiveTiles *active) {
   int r = blockIdx.x, t = threadIdx.x;
   int id = indices[r * 32000 + shortlist_offset + t];
   p->target[r][t] = {id, scores[r * vocab + id]};
-  if (t < 64) atomicExch(active + id / 16, 1);
+  // Keep this group for the next draft and 32 more steps. Only NVFP4 advances the clock.
+  if (t < 64) atomicExch(active->until + id / 16, active->step + 33);
 }
-extern "C" void df_head(const uint4 *head, const B *x, float *s, int *tmp,
+
+__global__ void rescore(const uint4 *head, const B *x, float *s, const int *ids) {
+  int tok = blockIdx.y, id = ids[tok * 32000 + blockIdx.x];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  float c[4] = {};
+  partial<false>(head, x + tok * hidden, c, vocab / 16, id / 16, hidden);
+  __shared__ float sums[8];
+  if (lane == id % 8 * 4) sums[warp] = id % 16 < 8 ? c[0] : c[2];
+  __syncthreads();
+  if (!threadIdx.x) {
+    float value = sums[0];
+    for (int i = 1; i < 8; i++) value += sums[i];
+    s[tok * vocab + id] = value;
+  }
+}
+
+extern "C" void df_head(const uint4 *head, const unsigned *head4, const B *x, float *s, int *tmp,
                         Predictions *p, int n, Work *d) {
-  tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
-  shortlist(s, tmp, n);
-  if (n == 1) cudaMemsetAsync(d->active, 0, sizeof(d->active), stream);
-  collect<<<n, 128, 0, stream>>>(p, s, tmp, d->active);
+  if (head4) {
+    auto buf = (unsigned *)d->ctx;
+    spark::pack4<false><<<8 * hidden / 2048, 128, 0, stream>>>(x, buf, 8, hidden);
+    spark::mul4<<<vocab / 16, 128, 0, stream>>>(head4, buf, s, vocab, hidden, 8);
+    shortlist(s, tmp, n);
+    int *ids = tmp + shortlist_offset;
+    rescore<<<dim3(128, n), 256, 0, stream>>>(head, x, s, ids);
+    select_rows<<<dim3(1, n), 128, 0, stream>>>(s, ids, ids, 128, vocab);
+  } else {
+    tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
+    shortlist(s, tmp, n);
+  }
+  if (n == 1) cudaMemsetAsync(&d->active, 0, sizeof(d->active), stream);
+  collect<<<n, 128, 0, stream>>>(p, s, tmp, &d->active);
 }
 
 __global__ void prepare(const Request *r, int *ids) {
@@ -306,8 +345,9 @@ __global__ void prepare(const Request *r, int *ids) {
 
 // The selector conditions each of the 16 candidates on the preceding choice.
 __global__ void walk(const Request *r, const B *pred, const B *succ, const B *projection,
-                     const float *scores, const int *indices, int *ids, Predictions *p) {
+                     const float *scores, const int *indices, int *ids, Predictions *p, int *step) {
   int t = threadIdx.x, c = t / 32, lane = t % 32;
+  if (!t && step) ++*step;
   __shared__ float logits[16];
   for (int j = 0; j < 7; j++) {
     int id = indices[(j + 1) * 32000 + shortlist_offset + c];
@@ -391,8 +431,6 @@ struct Model {
 };
 extern "C" size_t df_bytes() { return sizeof(Work); }
 
-// Only the five large draft projections use low precision. The target
-// always verifies against its original Q6_K/Q8_0 weights.
 static bool packed_draft;
 extern "C" int df_config() {
   int mode = draft_caps();
@@ -419,17 +457,27 @@ static int draft_mm(const B *w, B *x, B *y, int rows, int k, Work *d) {
   return cudaPeekAtLastError();
 }
 
+static int context_mm(bool fast, const B *w, const B *x, B *y, B *tmp, int rows, int k, int n) {
+  if (!fast) return audio_mm(w, x, y, rows, k, n);
+  return df_verify4((const unsigned *)(w + rows * k), x, y, (unsigned *)tmp, rows, k);
+}
+
+static int conv_mm(bool fast, const B *w, Work *d) {
+  if (!fast) return audio_mm(w, d->u, d->delta, 768, hidden, 8);
+  return df_verify4((const unsigned *)w, d->u, d->delta, (unsigned *)d->ctx, 768, hidden);
+}
+
 // Only verified target features persist in the draft cache. The temporary
 // bidirectional block is overwritten by the next target projection.
 extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
                        const int *pos, int cap, int n, const U *emb, const uint4 *head,
-                       int *ids, float *s, int *tmp, const Request *r, Predictions *p) {
+                       int *ids, float *s, int *tmp, const Request *r, Predictions *p, int fast) {
   bool draft = !taps;
   if (draft) {
     prepare<<<1, 8, 0, stream>>>(r, ids);
     nb_embed(emb, ids, d->x, 8);
   } else {
-    CHECK(audio_mm(m->fc, taps, d->ctx, hidden, 5 * hidden, n));
+    CHECK(context_mm(fast, m->fc, taps, d->ctx, d->a, hidden, 5 * hidden, n));
     spark::norm<<<n, 256, 0, stream>>>(d->ctx, m->ctx_norm, d->ctx, hidden);
   }
   for (int i = 0; i < 5; i++) {
@@ -437,14 +485,15 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
     B *input = d->ctx;
     if (draft) {
       spark::norm<<<8, 256, 0, stream>>>(d->x, l.in, d->u, hidden);
-      CHECK(audio_mm(l.attn_proj, d->u, d->delta, 768, hidden, 8));
+      CHECK(conv_mm(fast, l.attn_proj, d));
       convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.attn_base, d->a, 0);
       input = d->a;
       CHECK(draft_mm(l.q, input, d->q, 6144, hidden, d));
       rotate<<<dim3(48, 8), 64, 0, stream>>>(d->q, l.qn, nullptr, nullptr, pos, cap);
     }
-    CHECK(audio_mm(l.k, input, d->k, 1024, hidden, n));
-    CHECK(audio_mm(l.v, input, d->v, 1024, hidden, n));
+    B *scratch = draft ? d->ctx : d->a;
+    CHECK(context_mm(fast, l.k, input, d->k, scratch, 1024, hidden, n));
+    CHECK(context_mm(fast, l.v, input, d->v, scratch, 1024, hidden, n));
     rotate<<<dim3(8, n), 64, 0, stream>>>(d->k, l.kn, cache[i], d->v, pos, cap);
     if (!draft) continue;
     block_attention<true>(d->q, cache[i], d->b, d->parts, pos, cap);
@@ -452,7 +501,7 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
     convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.attn_base, d->a, 1);
     spark::add<<<96, 256, 0, stream>>>(d->x, d->a);
     spark::norm<<<8, 256, 0, stream>>>(d->x, l.post, d->u, hidden);
-    CHECK(audio_mm(l.mlp_proj, d->u, d->delta, 768, hidden, 8));
+    CHECK(conv_mm(fast, l.mlp_proj, d));
     convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.mlp_base, d->q, 0);
     CHECK(draft_mm(l.gate, d->q, d->a, 10752, hidden, d));
     CHECK(draft_mm(l.up, d->q, d->b, 10752, hidden, d));
@@ -464,9 +513,10 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
   if (draft) {
     spark::norm<<<8, 256, 0, stream>>>(d->x, m->norm, d->u, hidden);
     CHECK(audio_mm(m->project, d->u, d->a, 256, hidden, 8));
-    tile<false, true><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8, d->active);
+    tile<false, true><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8, &d->active);
     shortlist(s, tmp, 8);
-    walk<<<1, 512, 0, stream>>>(r, m->pred, m->succ, d->a, s, tmp, ids, p);
+    walk<<<1, 512, 0, stream>>>(r, m->pred, m->succ, d->a, s, tmp, ids, p,
+                               fast ? &d->active.step : nullptr);
   }
   return cudaPeekAtLastError();
 }

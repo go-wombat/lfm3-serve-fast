@@ -40,8 +40,9 @@ extern "C" {
         indices: P,
         request: P,
         predictions: P,
+        fast: i32,
     ) -> i32;
-    fn df_head(w: P, x: P, scores: P, indices: P, result: P, n: i32, work: P);
+    fn df_head(w: P, w4: P, x: P, scores: P, indices: P, result: P, n: i32, work: P);
     fn download(dst: P, src: P, n: usize) -> i32;
 }
 
@@ -73,9 +74,37 @@ impl DFlash {
             _ => "BF16",
         };
         let tmp = (mode == 0).then(|| Buf::new(FF * HIDDEN)).transpose()?;
+        // Context projections keep their BF16 prefix for variable-length prefill.
+        let pack = |raw: Buf, rows: usize, k: usize, context: bool| -> Result<Buf> {
+            if mode < 0 || (context && !verify4) {
+                return Ok(raw);
+            }
+            let offset = if context { raw.1 } else { 0 };
+            let stride = if mode == 1 { k / 2 + k / 16 } else { k + 4 };
+            let data = Buf::new(offset + rows * stride)?;
+            let scratch = tmp.as_ref().map_or(null_mut(), |b| b.0);
+            unsafe {
+                if context {
+                    check(copy_state(data.0, raw.0, offset))?;
+                }
+                check(spark_pack(
+                    raw.0,
+                    data.0.byte_add(offset),
+                    scratch,
+                    rows as i32,
+                    k as i32,
+                ))?;
+            }
+            Ok(data)
+        };
         // Matches Model and Layer in dflash.cuh.
         let mut weights = vec![
-            f.get("fc.weight", &[HIDDEN, HIDDEN * 5])?,
+            pack(
+                f.get("fc.weight", &[HIDDEN, HIDDEN * 5])?,
+                HIDDEN,
+                HIDDEN * 5,
+                true,
+            )?,
             f.get("hidden_norm.weight", &[HIDDEN])?,
             f.get("norm.weight", &[HIDDEN])?,
             f.get(
@@ -105,22 +134,16 @@ impl DFlash {
                 ("mlp.down_proj", HIDDEN, FF),
             ] {
                 let raw = get(&format!("{name}.weight"), &[rows, k])?;
-                if mode < 0 || rows == KV {
-                    weights.push(raw);
-                } else {
-                    let stride = if mode == 1 { k / 2 + k / 16 } else { k + 4 };
-                    let data = Buf::new(rows * stride)?;
-                    let scratch = tmp.as_ref().map_or(null_mut(), |b| b.0);
-                    check(unsafe { spark_pack(raw.0, data.0, scratch, rows as i32, k as i32) })?;
-                    weights.push(data);
-                }
+                weights.push(pack(raw, rows, k, rows == KV)?);
             }
             for conv in ["attention_conv", "mlp_conv"] {
                 weights.push(get(&format!("{conv}.base_kernel"), &[2, 2, HIDDEN])?);
-                weights.push(get(
-                    &format!("{conv}.kernel_projection.weight"),
-                    &[768, HIDDEN],
-                )?);
+                let raw = get(&format!("{conv}.kernel_projection.weight"), &[768, HIDDEN])?;
+                weights.push(if verify4 {
+                    pack(raw, 768, HIDDEN, false)?
+                } else {
+                    raw
+                });
             }
         }
         let kv = (0..5)
@@ -158,7 +181,7 @@ impl DFlash {
         }
     }
 
-    unsafe fn run(&self, e: &Nanbeige, taps: P, n: i32) -> Result<()> {
+    unsafe fn run(&self, e: &Nanbeige, taps: P, n: i32, decode: bool) -> Result<()> {
         let cache: [P; 5] = std::array::from_fn(|i| self.kv[i].0);
         check(df_run(
             self.ptr.as_ptr(),
@@ -169,21 +192,23 @@ impl DFlash {
             CAPACITY as i32,
             n,
             e.embeddings.0,
-            e.head.0,
+            e.head.data.0,
             e.ids.0,
             e.scores.0,
             e.indices.0,
             self.request.0,
             self.result.0,
+            (self.verify4 && decode && n == 8) as i32,
         ))
     }
 
     pub(super) unsafe fn context(&self, e: &Nanbeige, n: i32, predict: bool) -> Result<()> {
-        self.run(e, self.taps.0, n)?;
+        self.run(e, self.taps.0, n, !predict)?;
         if predict {
             let x = e.x.0.byte_add((n as usize - 1) * HIDDEN * 2);
             df_head(
-                e.head.0,
+                e.head.data.0,
+                null_mut(),
                 x,
                 e.scores.0,
                 e.indices.0,
@@ -196,10 +221,11 @@ impl DFlash {
     }
 
     unsafe fn cycle(&self, e: &Nanbeige) -> Result<()> {
-        self.run(e, null_mut(), 8)?;
+        self.run(e, null_mut(), 8, true)?;
         e.forward(8, false)?;
         df_head(
-            e.head.0,
+            e.head.data.0,
+            e.head.verify4,
             e.x.0,
             e.scores.0,
             e.indices.0,

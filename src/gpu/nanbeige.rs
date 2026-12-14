@@ -49,8 +49,7 @@ impl Matrix {
         let raw = Buf::load(f.tensor(name, &[input, output], ty)?)?;
         let mut verify4 = null_mut();
         let data = if let Some(d) = draft {
-            // Only the transformer projections get a second layout for verification.
-            let extra = if d.verify4 && name != "output" {
+            let extra = if d.verify4 {
                 input * output * 9 / 16
             } else {
                 0
@@ -109,7 +108,7 @@ pub struct Nanbeige {
     cache: Vec<Buf>,
     embeddings: Buf,
     norm: Buf,
-    head: Buf,
+    head: Matrix,
     ids: Buf,
     pos: Buf,
     x: Buf,
@@ -138,7 +137,7 @@ impl Nanbeige {
         let embeddings = Buf::load(f.tensor("token_embd", &[HIDDEN, VOCAB], 8)?)?;
         let draft = dflash.map(DFlash::load).transpose()?;
         let width = if draft.is_some() { 8 } else { 1 };
-        let head = Matrix::load(f, "output", HIDDEN, VOCAB, draft.as_ref())?.data;
+        let head = Matrix::load(f, "output", HIDDEN, VOCAB, draft.as_ref())?;
         let mut blocks = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let matrix = |name, k, rows| {
@@ -227,7 +226,7 @@ impl Nanbeige {
             d.context(self, n, predict)?;
         } else if predict {
             let last = x.byte_add((n as usize - 1) * HIDDEN * 2);
-            nb_head(self.head.0, last, self.scores.0, self.indices.0);
+            nb_head(self.head.data.0, last, self.scores.0, self.indices.0);
         }
         advance(self.pos.0, n);
         Ok(())

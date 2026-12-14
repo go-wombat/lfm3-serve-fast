@@ -62,7 +62,8 @@ __global__ void pack4(const B *x, unsigned *y, int rows, int k) {
   }
 #endif
 }
-__global__ void mul4(const unsigned *w, const unsigned *x, B *y, int rows,
+template <typename T>
+__global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
                      int k, int n) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = blockIdx.x,
@@ -93,7 +94,7 @@ __global__ void mul4(const unsigned *w, const unsigned *x, B *y, int rows,
         v += z[h][i][lane];
       int r = blockIdx.y * 8 + 2 * t + i % 2;
       if (r < n)
-        y[r * rows + warp * 16 + g + i / 2 * 8] = B(v / 4096.f);
+        y[r * rows + warp * 16 + g + i / 2 * 8] = T(v / 4096.f);
     }
 #endif
 }
