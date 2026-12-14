@@ -155,6 +155,41 @@ __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
   }
 }
 
+// Read each packed fragment once for several groups of eight prompt tokens.
+// One warp accumulates the whole K dimension in order, without a split-K sum.
+template <bool six, int groups>
+__global__ void short_prefill(const uint4 *packed, const B *x, B *y, int k, int n) {
+  int lane = threadIdx.x, g = lane / 4, t = lane % 4;
+  int rows = gridDim.x * 16;
+  float c[groups][4] = {};
+  const unsigned *in = (const unsigned *)(x + t * 2);
+#pragma unroll 2
+  for (int j = 0; j < k / 32; ++j) {
+    unsigned a[2][4];
+    fragment<six>(packed, gridDim.x * k, blockIdx.x * k + j * 32 + lane, a);
+#pragma unroll
+    for (int r = 0; r < groups; ++r) {
+      const unsigned *b = in + min(n - 1, g + r * 8) * (k / 2) + j * 16;
+      mma16816(c[r], a[0], b[0], b[4]);
+      mma16816(c[r], a[1], b[8], b[12]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < groups; ++r) {
+    int pos = 8 * r + 2 * t;
+    B *dst = y + pos * rows + blockIdx.x * 16 + g;
+    if (pos < n) { dst[0] = B(c[r][0]); dst[8] = B(c[r][2]); }
+    if (pos + 1 < n) { dst[rows] = B(c[r][1]); dst[rows + 8] = B(c[r][3]); }
+  }
+}
+template <int groups>
+static void prefill_mm(const uint4 *w, int type, const B *x, B *y, int rows, int k, int n) {
+  if (type == 14)
+    short_prefill<true, groups><<<rows / 16, 32, 0, stream>>>(w, x, y, k, n);
+  else
+    short_prefill<false, groups><<<rows / 16, 32, 0, stream>>>(w, x, y, k, n);
+}
+
 extern "C" int df_linear(const uint4 *w, int type, const B *x, B *y, B *tmp,
                          int rows, int k, int n) {
   if (n <= 8) {
@@ -162,13 +197,20 @@ extern "C" int df_linear(const uint4 *w, int type, const B *x, B *y, B *tmp,
       tile<true><<<rows / 16, 256, 0, stream>>>(w, x, y, k, n);
     else
       tile<false><<<rows / 16, 256, 0, stream>>>(w, x, y, k, n);
-    return 0;
+  } else if (n <= 16) {
+    prefill_mm<2>(w, type, x, y, rows, k, n);
+  } else if (n <= 32) {
+    prefill_mm<4>(w, type, x, y, rows, k, n);
+  } else if (n <= 80) {
+    prefill_mm<10>(w, type, x, y, rows, k, n);
+  } else {
+    if (type == 14)
+      expand<true><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
+    else
+      expand<false><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
+    return audio_mm(tmp, x, y, rows, k, n);
   }
-  if (type == 14)
-    expand<true><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
-  else
-    expand<false><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
-  return audio_mm(tmp, x, y, rows, k, n);
+  return 0;
 }
 
 struct Work {
