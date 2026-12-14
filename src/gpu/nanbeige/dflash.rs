@@ -198,7 +198,7 @@ impl DFlash {
             self.request.0,
             self.result.0,
             if decode && n == 8 {
-                e.head.verify4
+                e.head.verify4()
             } else {
                 null_mut()
             },
@@ -236,7 +236,7 @@ impl DFlash {
         e.forward(&e.decode, 8, false)?;
         df_head(
             e.head.data.0,
-            e.head.verify4,
+            e.head.verify4(),
             e.decode.x.0,
             e.scores.0,
             e.indices.0,

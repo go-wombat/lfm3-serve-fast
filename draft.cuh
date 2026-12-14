@@ -62,7 +62,20 @@ __global__ void pack4(const B *x, unsigned *y, int rows, int k) {
   }
 #endif
 }
-template <typename T>
+
+// Nanbeige's verifier stores four adjacent scales in 20 bits. Unpack
+// directly into the four bytes expected by the NVFP4 MMA instruction.
+__device__ __forceinline__ unsigned tile_scales(const unsigned *s, int tiles, int p, int row) {
+  const unsigned *a = s + 11 * p;
+  unsigned base = a[10];
+  if (base >= 128) return s[11 * tiles + 16 * (base - 128) + row];
+  int bit = row * 20, i = bit / 32;
+  unsigned v = __funnelshift_r(a[i], a[i + 1], bit % 32);
+  return base * 0x01010101u + ((v & 31u) | ((v << 3) & 0x1f00u) |
+                               ((v << 6) & 0x1f0000u) | ((v << 9) & 0x1f000000u));
+}
+
+template <bool compact = false, typename T>
 __device__ __forceinline__ void mul4_tile(int warp, const unsigned *w, const unsigned *x,
                                             T *y, int rows, int k, int n) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
@@ -72,8 +85,10 @@ __device__ __forceinline__ void mul4_tile(int warp, const unsigned *w, const uns
   for (int i = part; i < k / 64; i += blockDim.x / 32) {
     int p = warp * (k / 64) + i;
     auto a = w + p * 128 + lane, b = x + tok * k / 8 + i * 8 + t;
-    unsigned sa = w[rows * k / 8 + p * 16 + g + 8 * (t % 2)],
-             sb = x[n * k / 8 + tok * k / 64 + i];
+    int row = g + 8 * (t % 2);
+    const unsigned *scales = w + rows * k / 8;
+    unsigned sa = compact ? tile_scales(scales, rows * k / 1024, p, row) : scales[p * 16 + row];
+    unsigned sb = x[n * k / 8 + tok * k / 64 + i];
     asm volatile(
         "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_"
         "vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
@@ -98,10 +113,10 @@ __device__ __forceinline__ void mul4_tile(int warp, const unsigned *w, const uns
 #endif
 }
 
-template <typename T>
+template <bool compact = false, typename T>
 __global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
                      int k, int n) {
-  mul4_tile(blockIdx.x, w, x, y, rows, k, n);
+  mul4_tile<compact>(blockIdx.x, w, x, y, rows, k, n);
 }
 
 extern "C" int spark_pack(const B *x, U *w, U *tmp, int rows, int k) {

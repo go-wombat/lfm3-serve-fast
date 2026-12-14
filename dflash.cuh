@@ -49,7 +49,7 @@ __global__ void pack(const U *src, unsigned *packed, int k) {
 
 // Fit one E4M3 scale per 16 weights at load time. Test adjacent scales
 // around max/6 through max/4, keeping the lowest reconstruction error.
-__global__ void fit4(const U *src, unsigned *out, int type, int rows, int k) {
+__global__ void fit4(const U *src, unsigned *out, unsigned *scales, int type, int rows, int k) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   int i = blockIdx.x * 256 + threadIdx.x;
   float v[16], peak = 0;
@@ -86,17 +86,64 @@ __global__ void fit4(const U *src, unsigned *out, int type, int rows, int k) {
   }
   int row = i / (k / 16), col = i % (k / 16);
   int tile = (row / 16) * (k / 64) + col / 4;
-  reinterpret_cast<U *>(out + rows * k / 8)[tile * 64 + row % 16 * 4 + col % 4] = scale;
+  reinterpret_cast<U *>(scales)[tile * 64 + row % 16 * 4 + col % 4] = scale;
   int addr = tile * 128 + col % 4 / 2 * 64 + row % 16 / 8 * 32 + row % 8 * 4 + col % 2 * 2;
   out[addr] = bits[0];
   out[addr + 1] = bits[1];
 #endif
 }
 
-extern "C" int df_pack(const U *src, unsigned *packed, unsigned *verify4,
-                       int type, int rows, int k) {
-  if (verify4)
-    fit4<<<rows * k / 4096, 256, 0, stream>>>(src, verify4, type, rows, k);
+// One tile has 64 positive E4M3 scales. Store the minimum and 64 five-bit
+// differences. A tag >= 128 points to the original bytes for a wide range.
+__global__ void pack_scales(const unsigned *src, unsigned *out, int tiles, int *count) {
+  int tile = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tile >= tiles) return;
+  const U *raw = reinterpret_cast<const U *>(src + 16 * tile);
+  int lo = 127, hi = 0;
+  for (int i = 0; i < 64; ++i) {
+    lo = min(lo, int(raw[i]));
+    hi = max(hi, int(raw[i]));
+  }
+  unsigned *dst = out + 11 * tile;
+  if (hi - lo > 31) {
+    int index = atomicAdd(count, 1);
+    dst[10] = 128 + index;
+    dst = out + 11 * tiles + 16 * index;
+    for (int i = 0; i < 16; ++i) dst[i] = src[16 * tile + i];
+    return;
+  }
+  dst[10] = lo;
+  // Each group of 32 scales fills exactly five words.
+  for (int group = 0; group < 2; ++group) {
+    unsigned long long bits = 0;
+    for (int i = 0; i < 32; ++i) {
+      int shift = 5 * i % 32;
+      bits |= (unsigned long long)(raw[group * 32 + i] - lo) << shift;
+      if (shift >= 27) {
+        dst[group * 5 + i * 5 / 32] = unsigned(bits);
+        bits >>= 32;
+      }
+    }
+  }
+}
+
+// Reuse the Q6/Q8 destination during conversion. Even with all raw scales
+// this needs 171 words per 1024 weights plus one counter. Q6_K holds 210.
+extern "C" int df_prepare4(const U *src, unsigned *tmp, int type, int rows, int k, size_t *bytes) {
+  int tiles = rows * k / 1024;
+  unsigned *raw = tmp + tiles * 155;
+  int *count = reinterpret_cast<int *>(raw + tiles * 16);
+  CHECK(cudaMemsetAsync(count, 0, sizeof(int), stream));
+  fit4<<<tiles / 4, 256, 0, stream>>>(src, tmp, raw, type, rows, k);
+  pack_scales<<<(tiles + 127) / 128, 128, 0, stream>>>(raw, tmp + 128 * tiles, tiles, count);
+  int extra;
+  CHECK(cudaMemcpyAsync(&extra, count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+  CHECK(cudaStreamSynchronize(stream));
+  *bytes = (139 * tiles + 16 * extra) * sizeof(unsigned);
+  return 0;
+}
+
+extern "C" int df_pack(const U *src, unsigned *packed, int type, int rows, int k) {
   if (type == 14)
     pack<true><<<rows * k / 4096, 256, 0, stream>>>(src, packed, k);
   else
@@ -130,15 +177,20 @@ __global__ void pack_input(const B *x, unsigned *out, int k, const B *up = nullp
 #endif
 }
 
-extern "C" int df_verify4(const unsigned *w, const B *x, B *y, unsigned *tmp, int rows, int k) {
+template <bool compact>
+static int project4(const unsigned *w, const B *x, B *y, unsigned *tmp, int rows, int k) {
   pack_input<<<k / 64, 128, 0, stream>>>(x, tmp, k);
-  spark::mul4<<<rows / 16, 256, 0, stream>>>(w, tmp, y, rows, k, 8);
+  spark::mul4<compact><<<rows / 16, 256, 0, stream>>>(w, tmp, y, rows, k, 8);
   return cudaPeekAtLastError();
+}
+
+extern "C" int df_verify4(const unsigned *w, const B *x, B *y, unsigned *tmp, int rows, int k) {
+  return project4<true>(w, x, y, tmp, rows, k);
 }
 
 extern "C" int df_down4(const unsigned *w, const B *gate, const B *up, B *out, unsigned *tmp) {
   pack_input<true><<<10752 / 64, 128, 0, stream>>>(gate, tmp, 10752, up);
-  spark::mul4<<<hidden / 16, 256, 0, stream>>>(w, tmp, out, hidden, 10752, 8);
+  spark::mul4<true><<<hidden / 16, 256, 0, stream>>>(w, tmp, out, hidden, 10752, 8);
   return cudaPeekAtLastError();
 }
 
@@ -151,7 +203,7 @@ __global__ void group4(const unsigned *x, const unsigned *a, const unsigned *b,
   int i = blockIdx.x;
   bool first = i < rows / 16, last = qkv && i >= (rows + more) / 16;
   int tile = first ? i : (i - rows / 16) % (more / 16);
-  spark::mul4_tile(tile, first ? a : (last ? c : b), x, first ? y : (last ? v : z),
+  spark::mul4_tile<true>(tile, first ? a : (last ? c : b), x, first ? y : (last ? v : z),
                    first ? rows : more, hidden, 8);
 }
 
@@ -385,7 +437,7 @@ __global__ void rescore(const uint4 *head, const B *x, float *s, const int *ids)
 
 __global__ void screen4(const unsigned *w, const unsigned *x, float *s, const ActiveTiles *active) {
   if (active && skip_draft_tile(active, s)) return;
-  spark::mul4_tile(blockIdx.x, w, x, s, vocab, hidden, 8);
+  spark::mul4_tile<true>(blockIdx.x, w, x, s, vocab, hidden, 8);
 }
 
 // Both heads rescore the 128 shortlisted tokens in Q8. Only the draft
@@ -536,12 +588,12 @@ static int draft_mm(const B *w, B *x, B *y, int rows, int k, Work *d) {
 
 static int context_mm(bool fast, const B *w, const B *x, B *y, B *tmp, int rows, int k, int n) {
   if (!fast) return audio_mm(w, x, y, rows, k, n);
-  return df_verify4((const unsigned *)(w + rows * k), x, y, (unsigned *)tmp, rows, k);
+  return project4<false>((const unsigned *)(w + rows * k), x, y, (unsigned *)tmp, rows, k);
 }
 
 static int conv_mm(bool fast, const B *w, Work *d) {
   if (!fast) return audio_mm(w, d->u, d->delta, 768, hidden, 8);
-  return df_verify4((const unsigned *)w, d->u, d->delta, (unsigned *)d->ctx, 768, hidden);
+  return project4<false>((const unsigned *)w, d->u, d->delta, (unsigned *)d->ctx, 768, hidden);
 }
 
 // Only verified target features persist in the draft cache. The temporary

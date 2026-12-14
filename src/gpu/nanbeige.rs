@@ -21,7 +21,8 @@ extern "C" {
     fn nb_norm(x: P, add: P, w: P, out: P, n: i32);
     fn nb_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
     fn df_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
-    fn df_pack(w: P, out: P, verify4: P, ty: u32, rows: i32, k: i32) -> i32;
+    fn df_prepare4(w: P, tmp: P, ty: u32, rows: i32, k: i32, bytes: *mut usize) -> i32;
+    fn df_pack(w: P, out: P, ty: u32, rows: i32, k: i32) -> i32;
     fn df_verify4(w: P, x: P, y: P, tmp: P, rows: i32, k: i32) -> i32;
     fn df_down4(w: P, gate: P, up: P, out: P, tmp: P) -> i32;
     fn df_group4(x: P, tmp: P, a: P, b: P, c: P, y: P, z: P, v: P) -> i32;
@@ -31,7 +32,7 @@ extern "C" {
 
 struct Matrix {
     data: Buf,
-    verify4: P,
+    compact: Option<Buf>,
     packed: bool,
     ty: u32,
     input: i32,
@@ -50,34 +51,37 @@ impl Matrix {
             return Err(format!("expected Q8_0 or Q6_K for {name}").into());
         }
         let raw = Buf::load(f.tensor(name, &[input, output], ty)?)?;
-        let mut verify4 = null_mut();
+        let mut compact = None;
         let data = if let Some(d) = draft {
-            let extra = if d.verify4 {
-                input * output * 9 / 16
-            } else {
-                0
-            };
-            let buf = Buf::new(raw.1 + extra)?;
-            if extra != 0 {
-                verify4 = unsafe { buf.0.byte_add(raw.1) };
+            let buf = Buf::new(raw.1)?;
+            let (rows, k) = (output as i32, input as i32);
+            if d.verify4 {
+                let mut bytes = 0;
+                check(unsafe { df_prepare4(raw.0, buf.0, ty, rows, k, &mut bytes) })?;
+                let weights = Buf::new(bytes)?;
+                check(unsafe { copy_state(weights.0, buf.0, bytes) })?;
+                compact = Some(weights);
             }
-            check(unsafe { df_pack(raw.0, buf.0, verify4, ty, output as i32, input as i32) })?;
+            check(unsafe { df_pack(raw.0, buf.0, ty, rows, k) })?;
             buf
         } else {
             raw
         };
         Ok(Self {
             data,
-            verify4,
+            compact,
             packed: draft.is_some(),
             ty,
             input: input as i32,
             output: output as i32,
         })
     }
+    fn verify4(&self) -> P {
+        self.compact.as_ref().map_or(null_mut(), |buf| buf.0)
+    }
     unsafe fn apply(&self, x: P, y: P, tmp: P, n: i32, verify: bool) -> Result<()> {
-        if verify && !self.verify4.is_null() {
-            return check(df_verify4(self.verify4, x, y, tmp, self.output, self.input));
+        if verify && !self.verify4().is_null() {
+            return check(df_verify4(self.verify4(), x, y, tmp, self.output, self.input));
         }
         let run = if self.packed { df_linear } else { nb_linear };
         check(run(
@@ -245,14 +249,14 @@ impl Nanbeige {
                 if let Some((_, taps)) = draft {
                     DFlash::tap(pass_id * LAYERS + index, x, taps.0, n);
                 }
-                let grouped = verify && !layer.q.verify4.is_null();
+                let grouped = verify && layer.q.compact.is_some();
                 if grouped {
                     check(df_group4(
                         y,
                         tmp,
-                        layer.q.verify4,
-                        layer.k.verify4,
-                        layer.v.verify4,
+                        layer.q.verify4(),
+                        layer.k.verify4(),
+                        layer.v.verify4(),
                         a,
                         k,
                         v,
@@ -269,14 +273,14 @@ impl Nanbeige {
                     check(df_group4(
                         y,
                         tmp,
-                        layer.gate.verify4,
-                        layer.up.verify4,
+                        layer.gate.verify4(),
+                        layer.up.verify4(),
                         null_mut(),
                         a,
                         b,
                         null_mut(),
                     ))?;
-                    check(df_down4(layer.down.verify4, a, b, delta, tmp))?;
+                    check(df_down4(layer.down.verify4(), a, b, delta, tmp))?;
                 } else {
                     layer.gate.apply(y, a, tmp, n, verify)?;
                     layer.up.apply(y, b, tmp, n, verify)?;
