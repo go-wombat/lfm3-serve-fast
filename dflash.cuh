@@ -110,6 +110,29 @@ extern "C" int df_verify4(const unsigned *w, const B *x, B *y, unsigned *tmp, in
   return cudaPeekAtLastError();
 }
 
+// Q/K/V and gate/up each share a packed input. Each block still writes
+// the same 16 rows to its projection's original output buffer.
+template <bool qkv>
+__global__ void group4(const unsigned *x, const unsigned *a, const unsigned *b,
+                       const unsigned *c, B *y, B *z, B *v) {
+  constexpr int rows = qkv ? 6144 : 10752, more = qkv ? 1024 : 10752;
+  int i = blockIdx.x;
+  bool first = i < rows / 16, last = qkv && i >= (rows + more) / 16;
+  int tile = first ? i : (i - rows / 16) % (more / 16);
+  spark::mul4_tile(tile, first ? a : (last ? c : b), x, first ? y : (last ? v : z),
+                   first ? rows : more, hidden, 8);
+}
+
+extern "C" int df_group4(const B *x, unsigned *tmp, const unsigned *a, const unsigned *b,
+                         const unsigned *c, B *y, B *z, B *v) {
+  spark::pack4<false><<<8 * hidden / 2048, 128, 0, stream>>>(x, tmp, 8, hidden);
+  if (c)
+    group4<true><<<(6144 + 2 * 1024) / 16, 256, 0, stream>>>(tmp, a, b, c, y, z, v);
+  else
+    group4<false><<<2 * 10752 / 16, 256, 0, stream>>>(tmp, a, b, c, y, z, v);
+  return cudaPeekAtLastError();
+}
+
 // Reconstruct the original BF16 operands without requantizing the target.
 template <bool six>
 __device__ __forceinline__ void fragment(const uint4 *packed, int count,
@@ -282,7 +305,7 @@ extern "C" int df_linear(const uint4 *w, int type, const B *x, B *y, B *tmp,
 }
 
 struct Work {
-  B ctx[1024 * hidden], k[1024 * 1024], v[1024 * 1024];
+  B ctx[8 * 10752];
   B x[8 * hidden], u[8 * hidden], q[8 * 6144], delta[8 * 768];
   B a[8 * 10752], b[8 * 10752];
   float parts[8 * 48 * 16 * 130];
@@ -471,18 +494,21 @@ static int conv_mm(bool fast, const B *w, Work *d) {
 // bidirectional block is overwritten by the next target projection.
 extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
                        const int *pos, int cap, int n, const U *emb, const uint4 *head,
-                       int *ids, float *s, int *tmp, const Request *r, Predictions *p, int fast) {
+                       int *ids, float *s, int *tmp, const Request *r, Predictions *p, int fast,
+                       B *context) {
+  // The target's unpack buffer is idle while the drafter updates its cache.
+  B *k = context + n * hidden, *v = k + n * 1024;
   bool draft = !taps;
   if (draft) {
     prepare<<<1, 8, 0, stream>>>(r, ids);
     nb_embed(emb, ids, d->x, 8);
   } else {
-    CHECK(context_mm(fast, m->fc, taps, d->ctx, d->a, hidden, 5 * hidden, n));
-    spark::norm<<<n, 256, 0, stream>>>(d->ctx, m->ctx_norm, d->ctx, hidden);
+    CHECK(context_mm(fast, m->fc, taps, context, d->a, hidden, 5 * hidden, n));
+    spark::norm<<<n, 256, 0, stream>>>(context, m->ctx_norm, context, hidden);
   }
   for (int i = 0; i < 5; i++) {
     auto l = m->layers[i];
-    B *input = d->ctx;
+    B *input = context;
     if (draft) {
       spark::norm<<<8, 256, 0, stream>>>(d->x, l.in, d->u, hidden);
       CHECK(conv_mm(fast, l.attn_proj, d));
@@ -492,9 +518,9 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
       rotate<<<dim3(48, 8), 64, 0, stream>>>(d->q, l.qn, nullptr, nullptr, pos, cap);
     }
     B *scratch = draft ? d->ctx : d->a;
-    CHECK(context_mm(fast, l.k, input, d->k, scratch, 1024, hidden, n));
-    CHECK(context_mm(fast, l.v, input, d->v, scratch, 1024, hidden, n));
-    rotate<<<dim3(8, n), 64, 0, stream>>>(d->k, l.kn, cache[i], d->v, pos, cap);
+    CHECK(context_mm(fast, l.k, input, k, scratch, 1024, hidden, n));
+    CHECK(context_mm(fast, l.v, input, v, scratch, 1024, hidden, n));
+    rotate<<<dim3(8, n), 64, 0, stream>>>(k, l.kn, cache[i], v, pos, cap);
     if (!draft) continue;
     block_attention<true>(d->q, cache[i], d->b, d->parts, pos, cap);
     CHECK(draft_mm(l.o, d->b, d->u, hidden, 6144, d));

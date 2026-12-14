@@ -1,5 +1,5 @@
 use super::*;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -41,6 +41,7 @@ extern "C" {
         request: P,
         predictions: P,
         fast: i32,
+        context: P,
     ) -> i32;
     fn df_head(w: P, w4: P, x: P, scores: P, indices: P, result: P, n: i32, work: P);
     fn download(dst: P, src: P, n: usize) -> i32;
@@ -52,7 +53,6 @@ pub(super) struct DFlash {
     ptr: Vec<P>,
     kv: Vec<Buf>,
     prefix: Vec<u32>,
-    taps: Buf,
     work: Buf,
     request: Buf,
     result: Buf,
@@ -160,7 +160,6 @@ impl DFlash {
             _weights: weights,
             kv,
             prefix: Vec::new(),
-            taps: Buf::new(5 * CHUNK * HIDDEN * 2)?,
             work: Buf::new(unsafe { df_bytes() })?,
             request: Buf::new(size_of::<Request>())?,
             result: Buf::new(size_of::<Predictions>())?,
@@ -174,10 +173,10 @@ impl DFlash {
         Ok(())
     }
 
-    pub(super) unsafe fn tap(&self, before: usize, x: P, n: i32) {
+    pub(super) unsafe fn tap(before: usize, x: P, taps: P, n: i32) {
         // The checkpoint uses the residual stream after unrolled layers 1,10,22,32,40.
         if let Some(slot) = [2, 11, 23, 33, 41].iter().position(|&i| i == before) {
-            df_tap(x, self.taps.0, slot as i32, n);
+            df_tap(x, taps, slot as i32, n);
         }
     }
 
@@ -199,13 +198,21 @@ impl DFlash {
             self.request.0,
             self.result.0,
             (self.verify4 && decode && n == 8) as i32,
+            e.scratch.0,
         ))
     }
 
-    pub(super) unsafe fn context(&self, e: &Nanbeige, n: i32, predict: bool) -> Result<()> {
-        self.run(e, self.taps.0, n, !predict)?;
+    pub(super) unsafe fn context(
+        &self,
+        e: &Nanbeige,
+        taps: P,
+        x: P,
+        n: i32,
+        predict: bool,
+    ) -> Result<()> {
+        self.run(e, taps, n, !predict)?;
         if predict {
-            let x = e.x.0.byte_add((n as usize - 1) * HIDDEN * 2);
+            let x = x.byte_add((n as usize - 1) * HIDDEN * 2);
             df_head(
                 e.head.data.0,
                 null_mut(),
@@ -222,11 +229,11 @@ impl DFlash {
 
     unsafe fn cycle(&self, e: &Nanbeige) -> Result<()> {
         self.run(e, null_mut(), 8, true)?;
-        e.forward(8, false)?;
+        e.forward(&e.decode, 8, false)?;
         df_head(
             e.head.data.0,
             e.head.verify4,
-            e.x.0,
+            e.decode.x.0,
             e.scores.0,
             e.indices.0,
             self.result.0,
@@ -372,15 +379,7 @@ impl Nanbeige {
                 (&(offset as i32) as *const i32).cast(),
                 4,
             ))?;
-            let mut chunks = ids[offset..].chunks(CHUNK).peekable();
-            while let Some(chunk) = chunks.next() {
-                check(upload(
-                    self.ids.0,
-                    chunk.as_ptr().cast(),
-                    size_of_val(chunk),
-                ))?;
-                self.forward(chunk.len() as i32, chunks.peek().is_none())?;
-            }
+            self.prefill(&ids[offset..], null_mut())?;
             check(download(
                 output.target.as_mut_ptr().cast(),
                 result,

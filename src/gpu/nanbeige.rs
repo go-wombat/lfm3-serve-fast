@@ -12,6 +12,7 @@ const KV: usize = 1024;
 // Permit an eight-position verification at the very end of the context.
 const CAPACITY: usize = CONTEXT + PAGE / (KV * 2);
 const FF: usize = 10752;
+const PREFILL: usize = 4096;
 const VOCAB: usize = 166144;
 const EOS: u32 = 166101;
 
@@ -22,6 +23,7 @@ extern "C" {
     fn df_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
     fn df_pack(w: P, out: P, verify4: P, ty: u32, rows: i32, k: i32) -> i32;
     fn df_verify4(w: P, x: P, y: P, tmp: P, rows: i32, k: i32) -> i32;
+    fn df_group4(x: P, tmp: P, a: P, b: P, c: P, y: P, z: P, v: P) -> i32;
     fn nb_attention(q: P, k: P, v: P, kv: P, y: P, parts: P, pos: P, cap: i32, n: i32);
     fn nb_head(w: P, x: P, scores: P, indices: P);
 }
@@ -111,6 +113,15 @@ pub struct Nanbeige {
     head: Matrix,
     ids: Buf,
     pos: Buf,
+    decode: Rows,
+    scratch: Buf,
+    scores: Buf,
+    indices: Buf,
+    seen: Buf,
+}
+
+// Only the small decode buffers need stable addresses for graph replay.
+struct Rows {
     x: Buf,
     normalized: Buf,
     residual: Buf,
@@ -118,10 +129,23 @@ pub struct Nanbeige {
     b: Buf,
     k: Buf,
     v: Buf,
-    scratch: Buf,
-    scores: Buf,
-    indices: Buf,
-    seen: Buf,
+    taps: Option<Buf>,
+}
+
+impl Rows {
+    fn new(n: usize, draft: bool) -> Result<Self> {
+        let rows = |width| Buf::new(n * width * 2);
+        Ok(Self {
+            x: rows(HIDDEN)?,
+            normalized: rows(HIDDEN)?,
+            residual: rows(HIDDEN)?,
+            a: rows(FF)?,
+            b: rows(FF)?,
+            k: rows(KV)?,
+            v: rows(KV)?,
+            taps: draft.then(|| rows(5 * HIDDEN)).transpose()?,
+        })
+    }
 }
 
 impl Nanbeige {
@@ -159,26 +183,19 @@ impl Nanbeige {
         let cache = (0..LAYERS * LOOPS)
             .map(|_| Buf::virtual_kv(CAPACITY * 2 * KV * 2))
             .collect::<Result<_>>()?;
-        let rows = |width| Buf::new(CHUNK * width * 2);
         Ok(Self {
             graph: None,
+            decode: Rows::new(width, draft.is_some())?,
             draft,
             blocks,
             cache,
             embeddings,
             head,
             norm: Buf::load(f.tensor("output_norm", &[HIDDEN], 0)?)?,
-            ids: Buf::new(CHUNK * 4)?,
+            ids: Buf::new(PREFILL * 4)?,
             pos: Buf::new(4)?,
-            x: rows(HIDDEN)?,
-            normalized: rows(HIDDEN)?,
-            residual: rows(HIDDEN)?,
-            a: rows(FF)?,
-            b: rows(FF)?,
-            k: rows(KV)?,
-            v: rows(KV)?,
-            // One unpacked prefill matrix or the split attention partials.
-            scratch: Buf::new(HIDDEN * FF * 2)?,
+            // Reuse the unpack buffer for attention partials and draft context/K/V.
+            scratch: Buf::new((HIDDEN * FF).max(PREFILL * (HIDDEN + 2 * KV)) * 2)?,
             scores: Buf::new((VOCAB + 128) * width * 4)?,
             indices: Buf::new(32000 * width * 4)?,
             seen: Buf::new(VOCAB * 4)?,
@@ -195,9 +212,28 @@ impl Nanbeige {
         Ok(())
     }
 
-    unsafe fn forward(&self, n: i32, predict: bool) -> Result<()> {
-        let (x, y, delta) = (self.x.0, self.normalized.0, self.residual.0);
-        let (a, b, k, v, tmp) = (self.a.0, self.b.0, self.k.0, self.v.0, self.scratch.0);
+    unsafe fn prefill(&self, ids: &[u32], seen: P) -> Result<()> {
+        let rows = Rows::new(ids.len().min(PREFILL), self.draft.is_some())?;
+        let mut chunks = ids.chunks(PREFILL).peekable();
+        while let Some(chunk) = chunks.next() {
+            let n = chunk.len() as i32;
+            check(upload(
+                self.ids.0,
+                chunk.as_ptr().cast(),
+                std::mem::size_of_val(chunk),
+            ))?;
+            if !seen.is_null() {
+                remember(self.ids.0, n, seen);
+            }
+            self.forward(&rows, n, chunks.peek().is_none())?;
+        }
+        Ok(())
+    }
+
+    unsafe fn forward(&self, rows: &Rows, n: i32, predict: bool) -> Result<()> {
+        let (x, y, delta) = (rows.x.0, rows.normalized.0, rows.residual.0);
+        let (a, b, k, v, tmp) = (rows.a.0, rows.b.0, rows.k.0, rows.v.0, self.scratch.0);
+        let draft = self.draft.as_ref().zip(rows.taps.as_ref());
         let verify = n == 8 && !predict;
         nb_embed(self.embeddings.0, self.ids.0, x, n);
         // Share all 22 blocks, but keep independent K/V planes for each pass.
@@ -205,25 +241,52 @@ impl Nanbeige {
             let mut add = null_mut();
             for (index, (layer, kv)) in self.blocks.iter().zip(pass).enumerate() {
                 nb_norm(x, add, layer.attn_norm.0, y, n);
-                if let Some(d) = &self.draft {
-                    d.tap(pass_id * LAYERS + index, x, n);
+                if let Some((_, taps)) = draft {
+                    DFlash::tap(pass_id * LAYERS + index, x, taps.0, n);
                 }
-                layer.q.apply(y, a, tmp, n, verify)?;
-                layer.k.apply(y, k, tmp, n, verify)?;
-                layer.v.apply(y, v, tmp, n, verify)?;
+                let grouped = verify && !layer.q.verify4.is_null();
+                if grouped {
+                    check(df_group4(
+                        y,
+                        tmp,
+                        layer.q.verify4,
+                        layer.k.verify4,
+                        layer.v.verify4,
+                        a,
+                        k,
+                        v,
+                    ))?;
+                } else {
+                    layer.q.apply(y, a, tmp, n, verify)?;
+                    layer.k.apply(y, k, tmp, n, verify)?;
+                    layer.v.apply(y, v, tmp, n, verify)?;
+                }
                 nb_attention(a, k, v, kv.0, b, tmp, self.pos.0, CAPACITY as i32, n);
                 layer.out.apply(b, delta, tmp, n, verify)?;
                 nb_norm(x, delta, layer.ffn_norm.0, y, n);
-                layer.gate.apply(y, a, tmp, n, verify)?;
-                layer.up.apply(y, b, tmp, n, verify)?;
+                if grouped {
+                    check(df_group4(
+                        y,
+                        tmp,
+                        layer.gate.verify4,
+                        layer.up.verify4,
+                        null_mut(),
+                        a,
+                        b,
+                        null_mut(),
+                    ))?;
+                } else {
+                    layer.gate.apply(y, a, tmp, n, verify)?;
+                    layer.up.apply(y, b, tmp, n, verify)?;
+                }
                 silu(a, b, n * FF as i32);
                 layer.down.apply(a, delta, tmp, n, verify)?;
                 add = delta;
             }
             nb_norm(x, delta, self.norm.0, x, n);
         }
-        if let Some(d) = &self.draft {
-            d.context(self, n, predict)?;
+        if let Some((d, taps)) = draft {
+            d.context(self, taps.0, x, n, predict)?;
         } else if predict {
             let last = x.byte_add((n as usize - 1) * HIDDEN * 2);
             nb_head(self.head.data.0, last, self.scores.0, self.indices.0);
@@ -261,19 +324,7 @@ impl Nanbeige {
         self.resize(ids.len())?;
         self.pos.zero()?;
         unsafe {
-            let mut chunks = ids.chunks(CHUNK).peekable();
-            while let Some(chunk) = chunks.next() {
-                let n = chunk.len() as i32;
-                check(upload(
-                    self.ids.0,
-                    chunk.as_ptr().cast(),
-                    std::mem::size_of_val(chunk),
-                ))?;
-                if !seen.is_null() {
-                    remember(self.ids.0, n, seen);
-                }
-                self.forward(n, chunks.peek().is_none())?;
-            }
+            self.prefill(ids, seen)?;
             for step in 0..limit {
                 if step != 0 {
                     let pos = ids.len() + step - 1;
@@ -281,7 +332,7 @@ impl Nanbeige {
                         self.resize(pos + 1)?;
                     }
                     if self.graph.is_none() {
-                        self.graph = Some(Graph::capture(|| self.forward(1, true))?);
+                        self.graph = Some(Graph::capture(|| self.forward(&self.decode, 1, true))?);
                     }
                     check(replay(self.graph.as_ref().unwrap().0))?;
                 }

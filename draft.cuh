@@ -63,11 +63,10 @@ __global__ void pack4(const B *x, unsigned *y, int rows, int k) {
 #endif
 }
 template <typename T>
-__global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
-                     int k, int n) {
+__device__ __forceinline__ void mul4_tile(int warp, const unsigned *w, const unsigned *x,
+                                            T *y, int rows, int k, int n) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, warp = blockIdx.x,
-      part = threadIdx.x / 32;
+  int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, part = threadIdx.x / 32;
   int tok = (blockIdx.y * 8 + g) % n;
   float c[4] = {};
   for (int i = part; i < k / 64; i += blockDim.x / 32) {
@@ -97,6 +96,12 @@ __global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
         y[r * rows + warp * 16 + g + i / 2 * 8] = T(v / 4096.f);
     }
 #endif
+}
+
+template <typename T>
+__global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
+                     int k, int n) {
+  mul4_tile(blockIdx.x, w, x, y, rows, k, n);
 }
 
 extern "C" int spark_pack(const B *x, U *w, U *tmp, int rows, int k) {
