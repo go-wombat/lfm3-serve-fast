@@ -104,9 +104,41 @@ extern "C" int df_pack(const U *src, unsigned *packed, unsigned *verify4,
   return cudaStreamSynchronize(stream);
 }
 
+// Four lanes pack a 16-value NVFP4 group. Each lane reads four adjacent
+// BF16 values and writes two bytes, including the optional SwiGLU product.
+template<bool gated = false>
+__global__ void pack_input(const B *x, unsigned *out, int k, const B *up = nullptr) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  uint2 raw = reinterpret_cast<const uint2 *>(x)[i], other;
+  if constexpr (gated) other = reinterpret_cast<const uint2 *>(up)[i];
+  float v[4], peak = 0;
+  for (int j = 0; j < 4; ++j) {
+    float a = reinterpret_cast<const B *>(&raw)[j];
+    if constexpr (gated) a = float(B(a / (1 + expf(-a))) * reinterpret_cast<const B *>(&other)[j]);
+    v[j] = a;
+    peak = fmaxf(peak, fabsf(a));
+  }
+  for (int d = 1; d <= 2; d *= 2)
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+  spark::F8 scale = spark::F8(fmaxf(peak * (8.f / 6.f), .001953125f));
+  if (i % 4 == 0) reinterpret_cast<U *>(out + k)[i / 4] = scale.__x;
+  float inv = 8.f / float(scale);
+  __nv_fp4x2_e2m1 lo(make_float2(v[0] * inv, v[1] * inv));
+  __nv_fp4x2_e2m1 hi(make_float2(v[2] * inv, v[3] * inv));
+  reinterpret_cast<unsigned short *>(out)[i] = lo.__x | (hi.__x << 8);
+#endif
+}
+
 extern "C" int df_verify4(const unsigned *w, const B *x, B *y, unsigned *tmp, int rows, int k) {
-  spark::pack4<false><<<8 * k / 2048, 128, 0, stream>>>(x, tmp, 8, k);
+  pack_input<<<k / 64, 128, 0, stream>>>(x, tmp, k);
   spark::mul4<<<rows / 16, 256, 0, stream>>>(w, tmp, y, rows, k, 8);
+  return cudaPeekAtLastError();
+}
+
+extern "C" int df_down4(const unsigned *w, const B *gate, const B *up, B *out, unsigned *tmp) {
+  pack_input<true><<<10752 / 64, 128, 0, stream>>>(gate, tmp, 10752, up);
+  spark::mul4<<<hidden / 16, 256, 0, stream>>>(w, tmp, out, hidden, 10752, 8);
   return cudaPeekAtLastError();
 }
 
@@ -125,7 +157,7 @@ __global__ void group4(const unsigned *x, const unsigned *a, const unsigned *b,
 
 extern "C" int df_group4(const B *x, unsigned *tmp, const unsigned *a, const unsigned *b,
                          const unsigned *c, B *y, B *z, B *v) {
-  spark::pack4<false><<<8 * hidden / 2048, 128, 0, stream>>>(x, tmp, 8, hidden);
+  pack_input<<<hidden / 64, 128, 0, stream>>>(x, tmp, hidden);
   if (c)
     group4<true><<<(6144 + 2 * 1024) / 16, 256, 0, stream>>>(tmp, a, b, c, y, z, v);
   else
@@ -207,19 +239,23 @@ __device__ __forceinline__ void partial(const uint4 *packed, const B *x, float *
   }
 }
 
+// Keep common pieces and the tokenizer tail, plus recent target candidates.
+template <typename T>
+__device__ bool skip_draft_tile(const ActiveTiles *active, T *y) {
+  constexpr int keep = 16384 / 16;
+  if (blockIdx.x < keep || blockIdx.x >= vocab / 16 - keep ||
+      active->until[blockIdx.x] > active->step)
+    return false;
+  if (threadIdx.x < 128)
+    y[threadIdx.x / 16 * vocab + blockIdx.x * 16 + threadIdx.x % 16] = T(-INFINITY);
+  return true;
+}
+
 template <bool six, bool draft = false, typename T>
 __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
                      const ActiveTiles *active = nullptr) {
-  if constexpr (draft) {
-    // Keep common pieces and the tokenizer tail, plus recent target candidates.
-    constexpr int keep = 16384 / 16;
-    if (blockIdx.x >= keep && blockIdx.x < vocab / 16 - keep &&
-        active->until[blockIdx.x] <= active->step) {
-      if (threadIdx.x < 128)
-        y[threadIdx.x / 16 * vocab + blockIdx.x * 16 + threadIdx.x % 16] = T(-INFINITY);
-      return;
-    }
-  }
+  if constexpr (draft)
+    if (skip_draft_tile(active, y)) return;
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
   float c[4] = {};
@@ -344,20 +380,35 @@ __global__ void rescore(const uint4 *head, const B *x, float *s, const int *ids)
   }
 }
 
-extern "C" void df_head(const uint4 *head, const unsigned *head4, const B *x, float *s, int *tmp,
-                        Predictions *p, int n, Work *d) {
+__global__ void screen4(const unsigned *w, const unsigned *x, float *s, const ActiveTiles *active) {
+  if (active && skip_draft_tile(active, s)) return;
+  spark::mul4_tile(blockIdx.x, w, x, s, vocab, hidden, 8);
+}
+
+// Both heads rescore the 128 shortlisted tokens in Q8. Only the draft
+// restricts screening to active tiles. The target scans the full vocabulary.
+static void score_vocab(const uint4 *head, const unsigned *head4, const B *x, float *s, int *tmp,
+                        int n, Work *d, const ActiveTiles *active) {
   if (head4) {
     auto buf = (unsigned *)d->ctx;
-    spark::pack4<false><<<8 * hidden / 2048, 128, 0, stream>>>(x, buf, 8, hidden);
-    spark::mul4<<<vocab / 16, 128, 0, stream>>>(head4, buf, s, vocab, hidden, 8);
+    pack_input<<<hidden / 64, 128, 0, stream>>>(x, buf, hidden);
+    screen4<<<vocab / 16, 128, 0, stream>>>(head4, buf, s, active);
     shortlist(s, tmp, n);
     int *ids = tmp + shortlist_offset;
     rescore<<<dim3(128, n), 256, 0, stream>>>(head, x, s, ids);
     select_rows<<<dim3(1, n), 128, 0, stream>>>(s, ids, ids, 128, vocab);
   } else {
-    tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
+    if (active)
+      tile<false, true><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n, active);
+    else
+      tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
     shortlist(s, tmp, n);
   }
+}
+
+extern "C" void df_head(const uint4 *head, const unsigned *head4, const B *x, float *s, int *tmp,
+                        Predictions *p, int n, Work *d) {
+  score_vocab(head, head4, x, s, tmp, n, d, nullptr);
   if (n == 1) cudaMemsetAsync(&d->active, 0, sizeof(d->active), stream);
   collect<<<n, 128, 0, stream>>>(p, s, tmp, &d->active);
 }
@@ -465,7 +516,7 @@ static int draft_mm(const B *w, B *x, B *y, int rows, int k, Work *d) {
   if (!packed_draft) return audio_mm(w, x, y, rows, k, 8);
   unsigned *tmp = (unsigned *)d->ctx;
   if (nvfp4) {
-    spark::pack4<false><<<8 * k / 2048, 128, 0, stream>>>(x, tmp, 8, k);
+    pack_input<<<k / 64, 128, 0, stream>>>(x, tmp, k);
     spark::mul4<<<rows / 16, rows <= 3072 ? 128 : 64, 0, stream>>>(
         (const unsigned *)w, tmp, y, rows, k, 8);
   } else {
@@ -494,11 +545,12 @@ static int conv_mm(bool fast, const B *w, Work *d) {
 // bidirectional block is overwritten by the next target projection.
 extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
                        const int *pos, int cap, int n, const U *emb, const uint4 *head,
-                       int *ids, float *s, int *tmp, const Request *r, Predictions *p, int fast,
+                       int *ids, float *s, int *tmp, const Request *r, Predictions *p, const unsigned *head4,
                        B *context) {
   // The target's unpack buffer is idle while the drafter updates its cache.
   B *k = context + n * hidden, *v = k + n * 1024;
   bool draft = !taps;
+  bool fast = head4 != nullptr;
   if (draft) {
     prepare<<<1, 8, 0, stream>>>(r, ids);
     nb_embed(emb, ids, d->x, 8);
@@ -539,8 +591,7 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
   if (draft) {
     spark::norm<<<8, 256, 0, stream>>>(d->x, m->norm, d->u, hidden);
     CHECK(audio_mm(m->project, d->u, d->a, 256, hidden, 8));
-    tile<false, true><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8, &d->active);
-    shortlist(s, tmp, 8);
+    score_vocab(head, head4, d->u, s, tmp, 8, d, &d->active);
     walk<<<1, 512, 0, stream>>>(r, m->pred, m->succ, d->a, s, tmp, ids, p,
                                fast ? &d->active.step : nullptr);
   }

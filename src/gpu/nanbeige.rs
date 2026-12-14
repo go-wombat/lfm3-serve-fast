@@ -23,6 +23,7 @@ extern "C" {
     fn df_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
     fn df_pack(w: P, out: P, verify4: P, ty: u32, rows: i32, k: i32) -> i32;
     fn df_verify4(w: P, x: P, y: P, tmp: P, rows: i32, k: i32) -> i32;
+    fn df_down4(w: P, gate: P, up: P, out: P, tmp: P) -> i32;
     fn df_group4(x: P, tmp: P, a: P, b: P, c: P, y: P, z: P, v: P) -> i32;
     fn nb_attention(q: P, k: P, v: P, kv: P, y: P, parts: P, pos: P, cap: i32, n: i32);
     fn nb_head(w: P, x: P, scores: P, indices: P);
@@ -275,12 +276,13 @@ impl Nanbeige {
                         b,
                         null_mut(),
                     ))?;
+                    check(df_down4(layer.down.verify4, a, b, delta, tmp))?;
                 } else {
                     layer.gate.apply(y, a, tmp, n, verify)?;
                     layer.up.apply(y, b, tmp, n, verify)?;
+                    silu(a, b, n * FF as i32);
+                    layer.down.apply(a, delta, tmp, n, verify)?;
                 }
-                silu(a, b, n * FF as i32);
-                layer.down.apply(a, delta, tmp, n, verify)?;
                 add = delta;
             }
             nb_norm(x, delta, self.norm.0, x, n);

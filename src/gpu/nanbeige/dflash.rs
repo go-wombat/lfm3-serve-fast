@@ -40,7 +40,7 @@ extern "C" {
         indices: P,
         request: P,
         predictions: P,
-        fast: i32,
+        head4: P,
         context: P,
     ) -> i32;
     fn df_head(w: P, w4: P, x: P, scores: P, indices: P, result: P, n: i32, work: P);
@@ -197,7 +197,11 @@ impl DFlash {
             e.indices.0,
             self.request.0,
             self.result.0,
-            (self.verify4 && decode && n == 8) as i32,
+            if decode && n == 8 {
+                e.head.verify4
+            } else {
+                null_mut()
+            },
             e.scratch.0,
         ))
     }
