@@ -1,0 +1,348 @@
+use super::*;
+use std::mem::{size_of, size_of_val};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Choice {
+    token: u32,
+    value: f32,
+}
+#[repr(C)]
+struct Predictions {
+    target: [[Choice; 128]; 8],
+    draft: [[Choice; 16]; 7],
+    proposal: [u32; 7],
+}
+#[repr(C)]
+struct Request {
+    anchor: u32,
+    temperature: f32,
+    draws: [f32; 7],
+}
+
+extern "C" {
+    fn df_config() -> i32;
+    fn spark_pack(x: P, w: P, tmp: P, rows: i32, k: i32) -> i32;
+    fn df_bytes() -> usize;
+    fn df_tap(x: P, dst: P, slot: i32, n: i32);
+    fn df_run(
+        model: *const P,
+        work: P,
+        taps: P,
+        cache: *const P,
+        pos: P,
+        cap: i32,
+        n: i32,
+        emb: P,
+        head: P,
+        ids: P,
+        scores: P,
+        indices: P,
+        request: P,
+        predictions: P,
+    ) -> i32;
+    fn df_head(w: P, x: P, scores: P, indices: P, result: P, n: i32);
+    fn download(dst: P, src: P, n: usize) -> i32;
+}
+
+pub(super) struct DFlash {
+    _weights: Vec<Buf>,
+    ptr: Vec<P>,
+    kv: Vec<Buf>,
+    taps: Buf,
+    work: Buf,
+    request: Buf,
+    result: Buf,
+}
+
+impl DFlash {
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        let f = Weights::open(path)?;
+        let mode = unsafe { df_config() };
+        let format = match mode {
+            1 => "NVFP4",
+            0 => "FP8",
+            _ => "BF16",
+        };
+        let tmp = (mode == 0).then(|| Buf::new(FF * HIDDEN)).transpose()?;
+        // Matches Model and Layer in dflash.cuh.
+        let mut weights = vec![
+            f.get("fc.weight", &[HIDDEN, HIDDEN * 5])?,
+            f.get("hidden_norm.weight", &[HIDDEN])?,
+            f.get("norm.weight", &[HIDDEN])?,
+            f.get(
+                "candidate_selector.hidden_projection.weight",
+                &[256, HIDDEN],
+            )?,
+            f.get("candidate_selector.predecessor_codebook", &[VOCAB, 256])?,
+            f.get("candidate_selector.successor_codebook", &[VOCAB, 256])?,
+        ];
+        for i in 0..5 {
+            let get = |name: &str, dims: &[usize]| f.get(&format!("layers.{i}.{name}"), dims);
+            for (name, width) in [
+                ("input_layernorm", HIDDEN),
+                ("post_attention_layernorm", HIDDEN),
+                ("self_attn.q_norm", 128),
+                ("self_attn.k_norm", 128),
+            ] {
+                weights.push(get(&format!("{name}.weight"), &[width])?);
+            }
+            for (name, rows, k) in [
+                ("self_attn.q_proj", Q, HIDDEN),
+                ("self_attn.k_proj", KV, HIDDEN),
+                ("self_attn.v_proj", KV, HIDDEN),
+                ("self_attn.o_proj", HIDDEN, Q),
+                ("mlp.gate_proj", FF, HIDDEN),
+                ("mlp.up_proj", FF, HIDDEN),
+                ("mlp.down_proj", HIDDEN, FF),
+            ] {
+                let raw = get(&format!("{name}.weight"), &[rows, k])?;
+                if mode < 0 || rows == KV {
+                    weights.push(raw);
+                } else {
+                    let stride = if mode == 1 { k / 2 + k / 16 } else { k + 4 };
+                    let data = Buf::new(rows * stride)?;
+                    let scratch = tmp.as_ref().map_or(null_mut(), |b| b.0);
+                    check(unsafe { spark_pack(raw.0, data.0, scratch, rows as i32, k as i32) })?;
+                    weights.push(data);
+                }
+            }
+            for conv in ["attention_conv", "mlp_conv"] {
+                weights.push(get(&format!("{conv}.base_kernel"), &[2, 2, HIDDEN])?);
+                weights.push(get(
+                    &format!("{conv}.kernel_projection.weight"),
+                    &[768, HIDDEN],
+                )?);
+            }
+        }
+        let kv = (0..5)
+            .map(|_| Buf::virtual_kv(CAPACITY * 2 * KV * 2))
+            .collect::<Result<_>>()?;
+        eprintln!("Nanbeige DFlash2 ({format}) enabled: {}", path.display());
+        Ok(Self {
+            ptr: weights.iter().map(|w| w.0).collect(),
+            _weights: weights,
+            kv,
+            taps: Buf::new(5 * CHUNK * HIDDEN * 2)?,
+            work: Buf::new(unsafe { df_bytes() })?,
+            request: Buf::new(size_of::<Request>())?,
+            result: Buf::new(size_of::<Predictions>())?,
+        })
+    }
+
+    pub(super) fn resize(&mut self, n: usize) -> Result<()> {
+        for kv in &mut self.kv {
+            kv.resize_kv_bytes(n * KV * 2)?;
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn tap(&self, before: usize, x: P, n: i32) {
+        // The checkpoint uses the residual stream after unrolled layers 1,10,22,32,40.
+        if let Some(slot) = [2, 11, 23, 33, 41].iter().position(|&i| i == before) {
+            df_tap(x, self.taps.0, slot as i32, n);
+        }
+    }
+
+    unsafe fn run(&self, e: &Nanbeige, taps: P, n: i32) -> Result<()> {
+        let cache: [P; 5] = std::array::from_fn(|i| self.kv[i].0);
+        check(df_run(
+            self.ptr.as_ptr(),
+            self.work.0,
+            taps,
+            cache.as_ptr(),
+            e.pos.0,
+            CAPACITY as i32,
+            n,
+            e.embeddings.0,
+            e.head.0,
+            e.ids.0,
+            e.scores.0,
+            e.indices.0,
+            self.request.0,
+            self.result.0,
+        ))
+    }
+
+    pub(super) unsafe fn context(&self, e: &Nanbeige, n: i32, predict: bool) -> Result<()> {
+        self.run(e, self.taps.0, n)?;
+        if predict {
+            let x = e.x.0.byte_add((n as usize - 1) * HIDDEN * 2);
+            df_head(e.head.0, x, e.scores.0, e.indices.0, self.result.0, 1);
+        }
+        Ok(())
+    }
+
+    unsafe fn cycle(&self, e: &Nanbeige) -> Result<()> {
+        self.run(e, null_mut(), 8)?;
+        e.forward(8, false)?;
+        df_head(e.head.0, e.x.0, e.scores.0, e.indices.0, self.result.0, 8);
+        Ok(())
+    }
+}
+
+fn distribution<'a>(row: &'a mut [Choice], s: Sampling, seen: &[bool]) -> &'a mut [Choice] {
+    if !seen.is_empty() {
+        for c in row.iter_mut() {
+            if seen[c.token as usize] {
+                c.value = if c.value < 0. {
+                    c.value * s.penalty
+                } else {
+                    c.value / s.penalty
+                };
+            }
+        }
+        row.sort_by(|a, b| b.value.total_cmp(&a.value));
+    }
+    if s.temperature == 0. {
+        row[0].value = 1.;
+        return &mut row[..1];
+    }
+    let top = &mut row[..s.top_k as usize];
+    let best = top[0].value;
+    let mut total = 0.;
+    for c in top.iter_mut() {
+        c.value = ((c.value - best) / s.temperature).exp();
+        total += c.value;
+    }
+    let mut mass = 0.;
+    let mut n = 0;
+    for c in top.iter() {
+        mass += c.value;
+        n += 1;
+        if mass >= s.top_p * total {
+            break;
+        }
+    }
+    for c in &mut top[..n] {
+        c.value /= mass;
+    }
+    &mut top[..n]
+}
+
+fn draw(p: &[Choice]) -> u32 {
+    let mut u = rand::random::<f32>() * p.iter().map(|c| c.value).sum::<f32>();
+    for c in p {
+        u -= c.value;
+        if u < 0. {
+            return c.token;
+        }
+    }
+    p.last().unwrap().token
+}
+
+// Accept with min(1, p/q). On rejection sample from the positive residual.
+// The eighth position has no draft proposal and supplies the bonus token.
+fn verify(p: &mut [Choice], q: &[Choice], id: u32) -> (u32, bool) {
+    let prob = |row: &[Choice], token| {
+        row.iter()
+            .find(|c| c.token == token)
+            .map_or(0., |c| c.value)
+    };
+    if rand::random::<f32>() * prob(q, id) < prob(p, id) {
+        return (id, true);
+    }
+    for c in p.iter_mut() {
+        c.value = (c.value - prob(q, c.token)).max(0.);
+    }
+    (draw(p), false)
+}
+
+impl Nanbeige {
+    pub(super) fn speculate(
+        &mut self,
+        ids: &[u32],
+        limit: usize,
+        s: Sampling,
+        mut emit: impl FnMut(u32) -> Result<bool>,
+    ) -> Result<()> {
+        let mut seen = if s.penalty == 1. {
+            vec![]
+        } else {
+            vec![false; VOCAB]
+        };
+        if !seen.is_empty() {
+            for &id in ids {
+                seen[id as usize] = true;
+            }
+        }
+        self.resize(ids.len() + 8)?;
+        self.pos.zero()?;
+        let mut output = Predictions {
+            target: [[Choice::default(); 128]; 8],
+            draft: [[Choice::default(); 16]; 7],
+            proposal: [0; 7],
+        };
+        let result = self.draft.as_ref().unwrap().result.0;
+        unsafe {
+            let mut chunks = ids.chunks(CHUNK).peekable();
+            while let Some(chunk) = chunks.next() {
+                check(upload(
+                    self.ids.0,
+                    chunk.as_ptr().cast(),
+                    size_of_val(chunk),
+                ))?;
+                self.forward(chunk.len() as i32, chunks.peek().is_none())?;
+            }
+            check(download(
+                output.target.as_mut_ptr().cast(),
+                result,
+                size_of_val(&output.target[0]),
+            ))?;
+        }
+        let mut anchor = draw(distribution(&mut output.target[0], s, &seen));
+        if anchor == EOS || !emit(anchor)? {
+            return Ok(());
+        }
+        let mut pos = ids.len();
+        let mut left = limit - 1;
+        while left > 0 {
+            self.resize(pos + 8)?;
+            let d = self.draft.as_ref().unwrap();
+            let req = Request {
+                anchor,
+                temperature: s.temperature,
+                draws: rand::random(),
+            };
+            unsafe {
+                // Both caches overwrite every rejected row starting at pos.
+                check(upload(self.pos.0, (&(pos as i32) as *const i32).cast(), 4))?;
+                check(upload(
+                    d.request.0,
+                    (&req as *const Request).cast(),
+                    size_of_val(&req),
+                ))?;
+                if self.graph.is_none() {
+                    self.graph = Some(Graph::capture(|| d.cycle(self))?);
+                }
+                check(replay(self.graph.as_ref().unwrap().0))?;
+                check(download(
+                    (&mut output as *mut Predictions).cast(),
+                    result,
+                    size_of::<Predictions>(),
+                ))?;
+            }
+            for i in 0..left.min(8) {
+                if !seen.is_empty() {
+                    seen[anchor as usize] = true;
+                }
+                let p = distribution(&mut output.target[i], s, &seen);
+                let (id, accepted) = if i == 7 {
+                    (draw(p), false)
+                } else {
+                    verify(p, &output.draft[i], output.proposal[i])
+                };
+                if id == EOS || !emit(id)? {
+                    return Ok(());
+                }
+                pos += 1;
+                left -= 1;
+                anchor = id;
+                if !accepted {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}

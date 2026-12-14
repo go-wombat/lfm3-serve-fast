@@ -395,13 +395,18 @@ __device__ const int native_fp4 =
     0;
 #endif
 
-extern "C" int spark_config(const char *mode) {
+static int draft_caps() {
   cudaFuncAttributes attr{};
   int fp4 = 0;
   if (cudaFuncGetAttributes(&attr, spark::gemm) != cudaSuccess ||
       attr.binaryVersion < 89 || attr.ptxVersion < 89 ||
       cudaMemcpyFromSymbol(&fp4, native_fp4, sizeof(fp4)) != cudaSuccess)
     return -1;
+  return fp4;
+}
+extern "C" int spark_config(const char *mode) {
+  int fp4 = draft_caps();
+  if (fp4 < 0) return -1;
   if (!strcmp(mode, "auto"))
     mode = fp4 ? "fast" : "reference";
   if (strcmp(mode, "fast") && strcmp(mode, "draft") &&

@@ -297,8 +297,8 @@ __global__ void rank_rows(const U *w, const float *scale, const B *x,
 }
 // Each group contributes its best 128. No global winner can be discarded.
 __global__ void select_rows(const float *score, const int *in, int *out,
-                            int n) {
-  score += blockIdx.y * 128000;
+                            int n, int stride = 128000) {
+  score += blockIdx.y * stride;
   if (in)
     in += blockIdx.y * 32000;
   out += blockIdx.y * 32000;
@@ -1415,3 +1415,4 @@ extern "C" void enc_attention(B *q,B *k,B *v,const B *qw,const B *kw,B *out,int 
 #include "draft.cuh"
 #include "voltron.cuh"
 #include "nanbeige.cuh"
+#include "dflash.cuh"

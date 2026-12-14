@@ -44,7 +44,7 @@ __device__ __forceinline__ int kv_index(int row, int col) {
 }
 
 // Prefill uses 64 positions for one head. Split verification shares each
-// KV tile across four positions and four heads. The draft sees its full block.
+// KV tile across 16 position/head pairs. The draft sees its full block.
 template <int T, bool full = false, int nq = 16, int nk = 4, bool gated = true>
 __global__ void __launch_bounds__(128)
     text_flash(const B *x, const B *cache, const B *gates, const int *pos,
@@ -57,11 +57,12 @@ __global__ void __launch_bounds__(128)
   int base = blockIdx.x * 64,
       row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
   if constexpr (split) {
-    kv = blockIdx.x;
-    h = kv * 4 + g % 4;
-    base = blockIdx.y * 4;
-    row[0] = base + g / 4;
-    row[1] = row[0] + 2;
+    constexpr int group = nq / nk == 6 ? 2 : 4;
+    h = blockIdx.x * group + g % group;
+    kv = h / (nq / nk);
+    base = blockIdx.y * (16 / group);
+    row[0] = base + g / group;
+    row[1] = row[0] + 8 / group;
   }
   const unsigned *words = reinterpret_cast<const unsigned *>(x);
   unsigned q[8][4]; // the warp's 16 queries as the A operand, one register set
@@ -178,7 +179,7 @@ __global__ void __launch_bounds__(128)
     if (row[i] >= m)
       continue;
     if constexpr (split) {
-      float *r = parts + ((row[i] * 16 + h) * gridDim.z + blockIdx.z) * 130;
+      float *r = parts + ((row[i] * nq + h) * gridDim.z + blockIdx.z) * 130;
       if (!t) {
         r[128] = sum[i] > 0 ? peak[i] * 0.69314718056f : -INFINITY;
         r[129] = sum[i];

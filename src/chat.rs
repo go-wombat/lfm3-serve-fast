@@ -103,9 +103,13 @@ impl Chat {
         root: &Path,
         looping: Option<LayerLoop>,
         draft: Option<&Path>,
+        dflash: Option<&Path>,
     ) -> Result<Self> {
         let weights = FileMap::open(model)?;
         let nanbeige = weights.architecture.as_deref() == Some("nanbeige");
+        if !nanbeige && dflash.is_some() {
+            return Err("--dflash2 requires Nanbeige4.3-3B".into());
+        }
         if nanbeige && (draft.is_some() || looping.is_some()) {
             return Err("DSpark and layer overrides require LFM3 weights".into());
         }
@@ -170,7 +174,7 @@ impl Chat {
             tok,
             env,
             engine: if nanbeige {
-                Backend::Nanbeige(Nanbeige::load(&weights)?)
+                Backend::Nanbeige(Nanbeige::load(&weights, dflash)?)
             } else {
                 Backend::Lfm(Engine::load(&weights, looping, draft)?)
             },

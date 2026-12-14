@@ -1,0 +1,357 @@
+// Eight positions per target verification. Reorder the original GGUF codes
+// once so a warp reads a complete 16x32 tile with coalesced loads.
+namespace dflash {
+using namespace nanbeige;
+
+template <bool six>
+__global__ void pack(const U *src, unsigned *packed, int k) {
+  int i = blockIdx.x * 256 + threadIdx.x, lane = i % 32;
+  int row = i / 32 / (k / 32) * 16 + lane / 4;
+  int col = i / 32 % (k / 32) * 32;
+  unsigned v[4] = {};
+  int count = gridDim.x * 256;
+  for (int z = 0; z < 4; z++) {
+    int r = row + z % 2 * 8, j = col + z / 2 * 16;
+    int first = r * k + j;
+    if constexpr (six) {
+      const U *b = src + first / 256 * 210;
+      int h = j / 128 % 2, g = j / 32 % 4;
+      // One half scale and two signed subgroup factors per 32 weights.
+      if (lane % 4 == z && z < 2) {
+        unsigned d = *reinterpret_cast<const unsigned short *>(b + 208);
+        unsigned s = *reinterpret_cast<const unsigned short *>(b + 192 + j / 16 % 16);
+        packed[3 * count + i / 4 * 2 + z] = d | (s << 16);
+      }
+      for (int u = 0; u < 4; u++) {
+        int l = j % 32 + lane % 4 * 2 + u / 2 * 8 + u % 2;
+        unsigned lo = b[h * 64 + (g % 2) * 32 + l] >> (g / 2 * 4);
+        unsigned hi = b[128 + h * 32 + l] >> (2 * g);
+        v[z / 2] |= (lo & 15) << ((z % 2) * 16 + u * 4);
+        v[2] |= (hi & 3) << (z * 8 + u * 2);
+      }
+    } else {
+      const U *b = src + first / 32 * 34;
+      if (lane % 4 == z && z < 2)
+        reinterpret_cast<half *>(packed + 4 * count)[i / 4 * 2 + z] =
+            *reinterpret_cast<const half *>(b);
+      for (int u = 0; u < 4; u++)
+        v[z] |= unsigned(b[2 + j % 32 + lane % 4 * 2 + u / 2 * 8 + u % 2]) << (8 * u);
+    }
+  }
+  if constexpr (six) {
+    for (int j = 0; j < 3; j++) packed[i / 32 * 96 + j * 32 + lane] = v[j];
+  } else {
+    reinterpret_cast<uint4 *>(packed)[i] = make_uint4(v[0], v[1], v[2], v[3]);
+  }
+}
+
+extern "C" int df_pack(const U *src, unsigned *packed, int type, int rows, int k) {
+  if (type == 14)
+    pack<true><<<rows * k / 4096, 256, 0, stream>>>(src, packed, k);
+  else
+    pack<false><<<rows * k / 4096, 256, 0, stream>>>(src, packed, k);
+  return cudaStreamSynchronize(stream);
+}
+
+// Reconstruct the original BF16 operands without requantizing the target.
+template <bool six>
+__device__ __forceinline__ void fragment(const uint4 *packed, int count,
+                                         int i, unsigned (&a)[2][4]) {
+  const unsigned *words = (const unsigned *)packed;
+  uint4 v;
+  if constexpr (six) {
+    const unsigned *u = words + i / 32 * 96 + i % 32;
+    v.x = u[0]; v.y = u[32]; v.z = u[64];
+  } else {
+    v = packed[i];
+  }
+#pragma unroll
+  for (int z = 0; z < 4; z++) {
+    int off = i / 4 * 2 + z % 2;
+    float d;
+    if constexpr (six) {
+      unsigned m = words[3 * count + off];
+      d = __half2float(__ushort_as_half(m & 65535)) * (signed char)(m >> (16 + z / 2 * 8));
+    } else {
+      d = __half2float(((const half *)(packed + count))[off]);
+    }
+    unsigned b = six ? ((z < 2 ? v.x : v.y) >> (16 * (z % 2))) : (&v.x)[z];
+#pragma unroll
+    for (int u = 0; u < 2; u++) {
+      int q0, q1;
+      if constexpr (six) {
+        unsigned p = (b >> (u * 8)) & 255;
+        unsigned r = (v.z >> (8 * z + u * 4)) & 15;
+        q0 = int((p & 15) | ((r & 3) << 4)) - 32;
+        q1 = int((p >> 4) | ((r & 12) << 2)) - 32;
+      } else {
+        q0 = (signed char)(b >> (u * 16));
+        q1 = (signed char)(b >> (u * 16 + 8));
+      }
+      a[z / 2][z % 2 + 2 * u] = bf16x2(d * q0, d * q1);
+    }
+  }
+}
+
+template <bool six>
+__global__ void expand(const uint4 *packed, unsigned *out, int k) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int row = i / 32 / (k / 32) * 16 + i % 32 / 4;
+  int col = i / 32 % (k / 32) * 32 + (i % 4) * 2;
+  unsigned a[2][4];
+  fragment<six>(packed, gridDim.x * 256, i, a);
+  for (int j = 0; j < 2; j++)
+    for (int b = 0; b < 4; b++)
+      out[((row + b % 2 * 8) * k + col + j * 16 + b / 2 * 8) / 2] = a[j][b];
+}
+
+template <bool six, typename T>
+__global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n) {
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
+  float c[4] = {};
+  const unsigned *in = (const unsigned *)(x + (g % n) * k + t * 2);
+#pragma unroll 2
+  for (int j = warp; j < k / 32; j += 8) {
+    unsigned a[2][4];
+    fragment<six>(packed, gridDim.x * k, blockIdx.x * k + j * 32 + lane, a);
+    mma16816(c, a[0], in[j * 16], in[j * 16 + 4]);
+    mma16816(c, a[1], in[j * 16 + 8], in[j * 16 + 12]);
+  }
+  __shared__ float4 sums[8][32];
+  sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+  __syncthreads();
+  if (!warp) {
+    float4 r = sums[0][lane];
+#pragma unroll
+    for (int i = 1; i < 8; i++) {
+      float4 s = sums[i][lane];
+      r.x += s.x; r.y += s.y; r.z += s.z; r.w += s.w;
+    }
+    int rows = gridDim.x * 16;
+    if (2 * t < n) {
+      y[2 * t * rows + row] = T(r.x);
+      y[2 * t * rows + row + 8] = T(r.z);
+    }
+    if (2 * t + 1 < n) {
+      y[(2 * t + 1) * rows + row] = T(r.y);
+      y[(2 * t + 1) * rows + row + 8] = T(r.w);
+    }
+  }
+}
+
+extern "C" int df_linear(const uint4 *w, int type, const B *x, B *y, B *tmp,
+                         int rows, int k, int n) {
+  if (n <= 8) {
+    if (type == 14)
+      tile<true><<<rows / 16, 256, 0, stream>>>(w, x, y, k, n);
+    else
+      tile<false><<<rows / 16, 256, 0, stream>>>(w, x, y, k, n);
+    return 0;
+  }
+  if (type == 14)
+    expand<true><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
+  else
+    expand<false><<<rows * k / 4096, 256, 0, stream>>>(w, (unsigned *)tmp, k);
+  return audio_mm(tmp, x, y, rows, k, n);
+}
+
+struct Choice { int token; float value; };
+struct Predictions {
+  Choice target[8][128], draft[7][16];
+  int proposal[7];
+};
+struct Request {
+  int anchor;
+  float temperature, draws[7];
+};
+
+__global__ void collect(Predictions *p, const float *scores, const int *indices) {
+  int r = blockIdx.x, t = threadIdx.x;
+  int id = indices[r * 32000 + shortlist_offset + t];
+  p->target[r][t] = {id, scores[r * vocab + id]};
+}
+extern "C" void df_head(const uint4 *head, const B *x, float *s, int *tmp,
+                        Predictions *p, int n) {
+  tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
+  shortlist(s, tmp, n);
+  collect<<<n, 128, 0, stream>>>(p, s, tmp);
+}
+
+__global__ void prepare(const Request *r, int *ids) {
+  ids[threadIdx.x] = threadIdx.x ? 166143 : r->anchor;
+}
+
+// The selector conditions each of the 16 candidates on the preceding choice.
+__global__ void walk(const Request *r, const B *pred, const B *succ, const B *projection,
+                     const float *scores, const int *indices, int *ids, Predictions *p) {
+  int t = threadIdx.x, c = t / 32, lane = t % 32;
+  __shared__ float logits[16];
+  for (int j = 0; j < 7; j++) {
+    int id = indices[(j + 1) * 32000 + shortlist_offset + c];
+    const B *a = pred + ids[j] * 256, *b = succ + id * 256;
+    float s = 0;
+    for (int k = lane; k < 256; k += 32)
+      s += float(a[k] * projection[(j + 1) * 256 + k]) * float(b[k]);
+    s = warp_sum(s);
+    if (!lane) {
+      logits[c] = scores[(j + 1) * vocab + id] + s;
+      p->draft[j][c].token = id;
+    }
+    __syncthreads();
+    if (!t) {
+      int best = 0;
+      for (int i = 1; i < 16; i++)
+        if (logits[i] > logits[best]) best = i;
+      float peak = logits[best], total = 0;
+      for (int i = 0; i < 16; i++) {
+        logits[i] = r->temperature > 0 ? expf((logits[i] - peak) / r->temperature) : float(best == i);
+        total += logits[i];
+      }
+      float u = r->draws[j];
+      int pick = 0;
+      for (int i = 0; i < 16; i++) {
+        float prob = logits[i] / total;
+        p->draft[j][i].value = prob;
+        u -= prob;
+        if (u >= 0 && i < 15) pick++;
+      }
+      ids[j + 1] = p->proposal[j] = p->draft[j][pick].token;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void tap(const B *x, B *dst, int slot) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  dst[(i / hidden * 5 + slot) * hidden + i % hidden] = x[i];
+}
+extern "C" void df_tap(const B *x, B *dst, int slot, int n) {
+  tap<<<n * hidden / 256, 256, 0, stream>>>(x, dst, slot);
+}
+
+// Two causal taps across the eight draft positions. Each group of 16 channels
+// shares a dynamic adjustment to its per-channel base kernel.
+__global__ void convolve(const B *x, const B *delta, const B *base, B *out, int side) {
+  int t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x, i = t * hidden + j;
+  delta += t * 768 + side * 384 + j / 16;
+  base += side * 2 * hidden + j;
+  B v = (base[0] + delta[0]) * x[i];
+  if (t) v += (base[hidden] + delta[192]) * x[i - hidden];
+  out[i] = v;
+}
+
+__global__ void rotate(B *x, const B *w, B *cache, const B *value, const int *pos, int cap) {
+  int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, p = *pos + t;
+  int i = (t * gridDim.x + h) * 128 + j;
+  float a = x[i], b = x[i + 64];
+  float d = rsqrtf(sum(a * a + b * b) / 128 + 1e-5f);
+  a = float(B(a * d) * w[j]);
+  b = float(B(b * d) * w[j + 64]);
+  float sn, cs;
+  sincosf(p * powf(120000000.f, -j / 64.f), &sn, &cs);
+  B *out = cache ? cache + (p * 8 + h) * 128 + j : x + i;
+  out[0] = B(a * cs - b * sn);
+  out[64] = B(b * cs + a * sn);
+  if (cache) {
+    out[cap * 1024] = value[i];
+    out[cap * 1024 + 64] = value[i + 64];
+  }
+}
+
+struct Layer {
+  B *in, *post, *qn, *kn, *q, *k, *v, *o, *gate, *up, *down;
+  B *attn_base, *attn_proj, *mlp_base, *mlp_proj;
+};
+struct Model {
+  B *fc, *ctx_norm, *norm, *project, *pred, *succ;
+  Layer layers[5];
+};
+struct Work {
+  B ctx[1024 * hidden], k[1024 * 1024], v[1024 * 1024];
+  B x[8 * hidden], u[8 * hidden], q[8 * 6144], delta[8 * 768];
+  B a[8 * 10752], b[8 * 10752];
+  float parts[8 * 48 * 16 * 130];
+};
+extern "C" size_t df_bytes() { return sizeof(Work); }
+
+// Only the five large draft projections use low precision. The target
+// always verifies against its original Q6_K/Q8_0 weights.
+static bool packed_draft;
+extern "C" int df_config() {
+  int mode = draft_caps();
+  packed_draft = mode >= 0;
+  nvfp4 = mode == 1;
+  return mode;
+}
+static int draft_mm(const B *w, B *x, B *y, int rows, int k, Work *d) {
+  if (!packed_draft) return audio_mm(w, x, y, rows, k, 8);
+  unsigned *tmp = (unsigned *)d->ctx;
+  if (nvfp4) {
+    spark::pack4<false><<<8 * k / 2048, 128, 0, stream>>>(x, tmp, 8, k);
+    spark::mul4<<<rows / 16, rows <= 3072 ? 128 : 64, 0, stream>>>(
+        (const unsigned *)w, tmp, y, rows, k, 8);
+  } else {
+    float *sc = (float *)(tmp + 8 * k / 4);
+    spark::quant<<<8, 256, 0, stream>>>(x, (spark::F8 *)tmp, sc, k);
+    int parts = rows <= 3072 ? 4 : 2;
+    spark::splitmm<<<dim3(rows / 64, parts), 128, 0, stream>>>(
+        (const unsigned *)w, tmp, sc, d->parts, rows, k, 8);
+    spark::merge_mm<<<rows * 8 / 256, 256, 0, stream>>>(
+        d->parts, (const float *)((const U *)w + rows * k), sc, y, rows, 8, parts);
+  }
+  return cudaPeekAtLastError();
+}
+
+// Only verified target features persist in the draft cache. The temporary
+// bidirectional block is overwritten by the next target projection.
+extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
+                       const int *pos, int cap, int n, const U *emb, const uint4 *head,
+                       int *ids, float *s, int *tmp, const Request *r, Predictions *p) {
+  bool draft = !taps;
+  if (draft) {
+    prepare<<<1, 8, 0, stream>>>(r, ids);
+    nb_embed(emb, ids, d->x, 8);
+  } else {
+    CHECK(audio_mm(m->fc, taps, d->ctx, hidden, 5 * hidden, n));
+    spark::norm<<<n, 256, 0, stream>>>(d->ctx, m->ctx_norm, d->ctx, hidden);
+  }
+  for (int i = 0; i < 5; i++) {
+    auto l = m->layers[i];
+    B *input = d->ctx;
+    if (draft) {
+      spark::norm<<<8, 256, 0, stream>>>(d->x, l.in, d->u, hidden);
+      CHECK(audio_mm(l.attn_proj, d->u, d->delta, 768, hidden, 8));
+      convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.attn_base, d->a, 0);
+      input = d->a;
+      CHECK(draft_mm(l.q, input, d->q, 6144, hidden, d));
+      rotate<<<dim3(48, 8), 64, 0, stream>>>(d->q, l.qn, nullptr, nullptr, pos, cap);
+    }
+    CHECK(audio_mm(l.k, input, d->k, 1024, hidden, n));
+    CHECK(audio_mm(l.v, input, d->v, 1024, hidden, n));
+    rotate<<<dim3(8, n), 64, 0, stream>>>(d->k, l.kn, cache[i], d->v, pos, cap);
+    if (!draft) continue;
+    block_attention<true>(d->q, cache[i], d->b, d->parts, pos, cap);
+    CHECK(draft_mm(l.o, d->b, d->u, hidden, 6144, d));
+    convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.attn_base, d->a, 1);
+    spark::add<<<96, 256, 0, stream>>>(d->x, d->a);
+    spark::norm<<<8, 256, 0, stream>>>(d->x, l.post, d->u, hidden);
+    CHECK(audio_mm(l.mlp_proj, d->u, d->delta, 768, hidden, 8));
+    convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.mlp_base, d->q, 0);
+    CHECK(draft_mm(l.gate, d->q, d->a, 10752, hidden, d));
+    CHECK(draft_mm(l.up, d->q, d->b, 10752, hidden, d));
+    silu(d->a, d->b, 8 * 10752);
+    CHECK(draft_mm(l.down, d->a, d->u, hidden, 10752, d));
+    convolve<<<dim3(12, 8), 256, 0, stream>>>(d->u, d->delta, l.mlp_base, d->a, 1);
+    spark::add<<<96, 256, 0, stream>>>(d->x, d->a);
+  }
+  if (draft) {
+    spark::norm<<<8, 256, 0, stream>>>(d->x, m->norm, d->u, hidden);
+    CHECK(audio_mm(m->project, d->u, d->a, 256, hidden, 8));
+    tile<false><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8);
+    shortlist(s, tmp, 8);
+    walk<<<1, 512, 0, stream>>>(r, m->pred, m->succ, d->a, s, tmp, ids, p);
+  }
+  return cudaPeekAtLastError();
+}
+} // namespace dflash

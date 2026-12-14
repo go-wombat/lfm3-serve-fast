@@ -1,4 +1,6 @@
 use super::*;
+mod dflash;
+use dflash::DFlash;
 
 pub const MODEL: &str = "Nanbeige/Nanbeige4.3-3B";
 pub const CONTEXT: usize = 524288;
@@ -7,6 +9,8 @@ const LOOPS: usize = 2;
 const HIDDEN: usize = 3072;
 const Q: usize = 6144;
 const KV: usize = 1024;
+// Permit an eight-position verification at the very end of the context.
+const CAPACITY: usize = CONTEXT + PAGE / (KV * 2);
 const FF: usize = 10752;
 const VOCAB: usize = 166144;
 const EOS: u32 = 166101;
@@ -15,31 +19,45 @@ extern "C" {
     fn nb_embed(w: P, ids: P, x: P, n: i32);
     fn nb_norm(x: P, add: P, w: P, out: P, n: i32);
     fn nb_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
+    fn df_linear(w: P, ty: u32, x: P, y: P, tmp: P, rows: i32, k: i32, n: i32) -> i32;
+    fn df_pack(w: P, out: P, ty: u32, rows: i32, k: i32) -> i32;
     fn nb_attention(q: P, k: P, v: P, kv: P, y: P, parts: P, pos: P, cap: i32, n: i32);
     fn nb_head(w: P, x: P, scores: P, indices: P);
 }
 
 struct Matrix {
     data: Buf,
+    packed: bool,
     ty: u32,
     input: i32,
     output: i32,
 }
 impl Matrix {
-    fn load(f: &FileMap, name: &str, input: usize, output: usize) -> Result<Self> {
+    fn load(f: &FileMap, name: &str, input: usize, output: usize, packed: bool) -> Result<Self> {
         let ty = f.tensor_type(name)?;
-        if !matches!(ty, 8 | 14) {
+        if !matches!(ty, 8 | 14) || (name == "output" && ty != 8) {
             return Err(format!("expected Q8_0 or Q6_K for {name}").into());
         }
+        let raw = Buf::load(f.tensor(name, &[input, output], ty)?)?;
+        let data = if packed {
+            let size = input * output;
+            let buf = Buf::new(size / 32 * if ty == 14 { 28 } else { 34 })?;
+            check(unsafe { df_pack(raw.0, buf.0, ty, output as i32, input as i32) })?;
+            buf
+        } else {
+            raw
+        };
         Ok(Self {
-            data: Buf::load(f.tensor(name, &[input, output], ty)?)?,
+            data,
+            packed,
             ty,
             input: input as i32,
             output: output as i32,
         })
     }
     unsafe fn apply(&self, x: P, y: P, tmp: P, n: i32) -> Result<()> {
-        check(nb_linear(
+        let run = if self.packed { df_linear } else { nb_linear };
+        check(run(
             self.data.0,
             self.ty,
             x,
@@ -65,6 +83,7 @@ struct Block {
 
 pub struct Nanbeige {
     graph: Option<Graph>,
+    draft: Option<DFlash>,
     blocks: Vec<Block>,
     cache: Vec<Buf>,
     embeddings: Buf,
@@ -86,7 +105,7 @@ pub struct Nanbeige {
 }
 
 impl Nanbeige {
-    pub fn load(f: &FileMap) -> Result<Self> {
+    pub fn load(f: &FileMap, dflash: Option<&Path>) -> Result<Self> {
         if !f
             .name
             .as_deref()
@@ -96,10 +115,13 @@ impl Nanbeige {
         }
         check(unsafe { init() })?;
         let embeddings = Buf::load(f.tensor("token_embd", &[HIDDEN, VOCAB], 8)?)?;
-        let head = Buf::load(f.tensor("output", &[HIDDEN, VOCAB], 8)?)?;
+        let packed = dflash.is_some();
+        let width = if packed { 8 } else { 1 };
+        let head = Matrix::load(f, "output", HIDDEN, VOCAB, packed)?.data;
         let mut blocks = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
-            let matrix = |name, k, rows| Matrix::load(f, &format!("blk.{i}.{name}"), k, rows);
+            let matrix =
+                |name, k, rows| Matrix::load(f, &format!("blk.{i}.{name}"), k, rows, packed);
             let norm = |name| Buf::load(f.tensor(&format!("blk.{i}.{name}"), &[HIDDEN], 0)?);
             blocks.push(Block {
                 attn_norm: norm("attn_norm")?,
@@ -114,11 +136,12 @@ impl Nanbeige {
             });
         }
         let cache = (0..LAYERS * LOOPS)
-            .map(|_| Buf::virtual_kv(CONTEXT * 2 * KV * 2))
+            .map(|_| Buf::virtual_kv(CAPACITY * 2 * KV * 2))
             .collect::<Result<_>>()?;
         let rows = |width| Buf::new(CHUNK * width * 2);
         Ok(Self {
             graph: None,
+            draft: dflash.map(DFlash::load).transpose()?,
             blocks,
             cache,
             embeddings,
@@ -135,13 +158,16 @@ impl Nanbeige {
             v: rows(KV)?,
             // One unpacked prefill matrix or the split attention partials.
             scratch: Buf::new(HIDDEN * FF * 2)?,
-            scores: Buf::new((VOCAB + 128) * 4)?,
-            indices: Buf::new(32000 * 4)?,
+            scores: Buf::new((VOCAB + 128) * width * 4)?,
+            indices: Buf::new(32000 * width * 4)?,
             seen: Buf::new(VOCAB * 4)?,
         })
     }
 
     fn resize(&mut self, tokens: usize) -> Result<()> {
+        if let Some(d) = &mut self.draft {
+            d.resize(tokens)?;
+        }
         for cache in &mut self.cache {
             cache.resize_kv_bytes(tokens * KV * 2)?;
         }
@@ -153,14 +179,17 @@ impl Nanbeige {
         let (a, b, k, v, tmp) = (self.a.0, self.b.0, self.k.0, self.v.0, self.scratch.0);
         nb_embed(self.embeddings.0, self.ids.0, x, n);
         // Share all 22 blocks, but keep independent K/V planes for each pass.
-        for pass in self.cache.chunks_exact(LAYERS) {
+        for (pass_id, pass) in self.cache.chunks_exact(LAYERS).enumerate() {
             let mut add = null_mut();
-            for (layer, kv) in self.blocks.iter().zip(pass) {
+            for (index, (layer, kv)) in self.blocks.iter().zip(pass).enumerate() {
                 nb_norm(x, add, layer.attn_norm.0, y, n);
+                if let Some(d) = &self.draft {
+                    d.tap(pass_id * LAYERS + index, x, n);
+                }
                 layer.q.apply(y, a, tmp, n)?;
                 layer.k.apply(y, k, tmp, n)?;
                 layer.v.apply(y, v, tmp, n)?;
-                nb_attention(a, k, v, kv.0, b, tmp, self.pos.0, CONTEXT as i32, n);
+                nb_attention(a, k, v, kv.0, b, tmp, self.pos.0, CAPACITY as i32, n);
                 layer.out.apply(b, delta, tmp, n)?;
                 nb_norm(x, delta, layer.ffn_norm.0, y, n);
                 layer.gate.apply(y, a, tmp, n)?;
@@ -171,7 +200,9 @@ impl Nanbeige {
             }
             nb_norm(x, delta, self.norm.0, x, n);
         }
-        if predict {
+        if let Some(d) = &self.draft {
+            d.context(self, n, predict)?;
+        } else if predict {
             let last = x.byte_add((n as usize - 1) * HIDDEN * 2);
             nb_head(self.head.0, last, self.scores.0, self.indices.0);
         }
@@ -196,6 +227,9 @@ impl Nanbeige {
             top_k: 1,
             penalty: 1.,
         });
+        if self.draft.is_some() {
+            return self.speculate(ids, limit, s, emit);
+        }
         let seen = if s.penalty == 1. {
             null_mut()
         } else {

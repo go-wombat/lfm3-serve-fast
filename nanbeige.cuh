@@ -105,10 +105,21 @@ extern "C" int nb_linear(const U *w, int type, const B *x, B *y, B *tmp,
     unpack<false><<<rows * k / 256, 256, 0, stream>>>(w, tmp);
   return audio_mm(tmp, x, y, rows, k, n);
 }
+template <bool full>
+static void block_attention(const B *q, const B *kv, B *out, float *parts,
+                            const int *pos, int cap) {
+  // Eight positions and two neighboring heads reuse each KV tile.
+  constexpr int splits = 16;
+  text_flash<32, full, 48, 8, false><<<dim3(24, 1, splits), 32, 0, stream>>>(
+      q, kv, nullptr, pos, false, nullptr, 8, cap, parts);
+  merge<48, false><<<dim3(48, 8), 256, 0, stream>>>(parts, nullptr, out, splits);
+}
 extern "C" void nb_attention(B *q, const B *k, const B *v, B *kv, B *y,
                              float *parts, const int *pos, int cap, int n) {
   rope<<<dim3(56, n), 64, 0, stream>>>(q, k, v, kv, pos, cap);
-  if (n > 1) {
+  if (n == 8) {
+    block_attention<false>(q, kv, y, parts, pos, cap);
+  } else if (n > 1) {
     text_flash<64, false, 48, 8, false><<<dim3((n + 63) / 64, 48), 128, 0, stream>>>(
         q, kv, nullptr, pos, false, y, n, cap);
   } else {
@@ -118,14 +129,17 @@ extern "C" void nb_attention(B *q, const B *k, const B *v, B *kv, B *y,
     merge<48, false><<<48, 256, 0, stream>>>(parts, nullptr, y, splits);
   }
 }
-extern "C" void nb_head(const U *w, const B *x, float *s, int *tmp) {
-  matvec<false><<<vocab, 128, 0, stream>>>(w, x, s, hidden);
+static void shortlist(float *s, int *tmp, int n) {
   constexpr int tiles = (vocab + 1023) / 1024;
   int *b = tmp + tiles * 128;
-  select_rows<<<tiles, 128, 0, stream>>>(s, nullptr, tmp, vocab);
-  select_rows<<<21, 128, 0, stream>>>(s, tmp, b, tiles * 128);
-  select_rows<<<3, 128, 0, stream>>>(s, b, tmp, 21 * 128);
-  select_rows<<<1, 128, 0, stream>>>(s, tmp, tmp + shortlist_offset, 3 * 128);
+  select_rows<<<dim3(tiles, n), 128, 0, stream>>>(s, nullptr, tmp, vocab, vocab);
+  select_rows<<<dim3(21, n), 128, 0, stream>>>(s, tmp, b, tiles * 128, vocab);
+  select_rows<<<dim3(3, n), 128, 0, stream>>>(s, b, tmp, 21 * 128, vocab);
+  select_rows<<<dim3(1, n), 128, 0, stream>>>(s, tmp, tmp + shortlist_offset, 3 * 128, vocab);
+}
+extern "C" void nb_head(const U *w, const B *x, float *s, int *tmp) {
+  matvec<false><<<vocab, 128, 0, stream>>>(w, x, s, hidden);
+  shortlist(s, tmp, 1);
   gather<<<1, 128, 0, stream>>>(s, tmp + shortlist_offset, s + vocab);
 }
 } // namespace nanbeige
