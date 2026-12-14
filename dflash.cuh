@@ -126,7 +126,8 @@ __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
   int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
   float c[4] = {};
   const unsigned *in = (const unsigned *)(x + (g % n) * k + t * 2);
-#pragma unroll 2
+  // Keep only one dequantized fragment live in each verification warp.
+#pragma unroll 1
   for (int j = warp; j < k / 32; j += 8) {
     unsigned a[2][4];
     fragment<six>(packed, gridDim.x * k, blockIdx.x * k + j * 32 + lane, a);

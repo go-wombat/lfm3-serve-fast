@@ -199,10 +199,15 @@ impl DFlash {
     }
 }
 
-fn distribution<'a>(row: &'a mut [Choice], s: Sampling, seen: &[bool]) -> &'a mut [Choice] {
+fn distribution<'a>(
+    row: &'a mut [Choice],
+    s: Sampling,
+    seen: &[bool],
+    path: &[u32],
+) -> &'a mut [Choice] {
     if !seen.is_empty() {
         for c in row.iter_mut() {
-            if seen[c.token as usize] {
+            if seen[c.token as usize] || path.contains(&c.token) {
                 c.value = if c.value < 0. {
                     c.value * s.penalty
                 } else {
@@ -249,21 +254,45 @@ fn draw(p: &[Choice]) -> u32 {
     p.last().unwrap().token
 }
 
-// Accept with min(1, p/q). On rejection sample from the positive residual.
-// The eighth position has no draft proposal and supplies the bonus token.
-fn verify(p: &mut [Choice], q: &[Choice], id: u32) -> (u32, bool) {
+// Block verification (arXiv:2403.10444). A later high p/q can rescue an
+// earlier low one. Keep the longest prefix selected by the residual draws.
+fn verify(block: &mut Predictions, s: Sampling, seen: &[bool]) -> (usize, u32) {
     let prob = |row: &[Choice], token| {
         row.iter()
             .find(|c| c.token == token)
             .map_or(0., |c| c.value)
     };
-    if rand::random::<f32>() * prob(q, id) < prob(p, id) {
-        return (id, true);
+    let mut weight = 1.;
+    let mut result = None;
+    for (i, row) in block.target.iter_mut().enumerate() {
+        let p = distribution(row, s, seen, &block.proposal[..i]);
+        let Some(q) = block.draft.get(i) else {
+            if rand::random::<f32>() < weight {
+                return (i, draw(p));
+            }
+            break;
+        };
+        let id = block.proposal[i];
+        let next = (weight * prob(p, id) / prob(q, id)).min(1.);
+        // A certain prefix supersedes every earlier residual.
+        if next == 1. {
+            weight = 1.;
+            continue;
+        }
+        let mut mass = 0.;
+        for c in p.iter_mut() {
+            c.value = (weight * c.value - prob(q, c.token)).max(0.);
+            mass += c.value;
+        }
+        if weight == 1. || rand::random::<f32>() * (mass + (1. - weight)) < mass {
+            result = Some((i, draw(p)));
+        }
+        if next == 0. {
+            break;
+        }
+        weight = next;
     }
-    for c in p.iter_mut() {
-        c.value = (c.value - prob(q, c.token)).max(0.);
-    }
-    (draw(p), false)
+    result.expect("rejected block must have a residual")
 }
 
 impl Nanbeige {
@@ -284,7 +313,7 @@ impl Nanbeige {
                 seen[id as usize] = true;
             }
         }
-        // Both KV caches retain the last prompt. Recompute the final token for logits.
+        // Both KV caches retain the prompt and verified history. Recompute the final token for logits.
         let prefix = &mut self.draft.as_mut().unwrap().prefix;
         let offset = prefix
             .iter()
@@ -321,9 +350,12 @@ impl Nanbeige {
             ))?;
         }
         self.draft.as_mut().unwrap().prefix.extend_from_slice(ids);
-        let mut anchor = draw(distribution(&mut output.target[0], s, &seen));
+        let mut anchor = draw(distribution(&mut output.target[0], s, &seen, &[]));
         if anchor == EOS || !emit(anchor)? {
             return Ok(());
+        }
+        if !seen.is_empty() {
+            seen[anchor as usize] = true;
         }
         let mut pos = ids.len();
         let mut left = limit - 1;
@@ -353,25 +385,25 @@ impl Nanbeige {
                     size_of::<Predictions>(),
                 ))?;
             }
-            for i in 0..left.min(8) {
-                if !seen.is_empty() {
-                    seen[anchor as usize] = true;
-                }
-                let p = distribution(&mut output.target[i], s, &seen);
-                let (id, accepted) = if i == 7 {
-                    (draw(p), false)
-                } else {
-                    verify(p, &output.draft[i], output.proposal[i])
-                };
+            let (accepted, bonus) = verify(&mut output, s, &seen);
+            let prefix = &mut self.draft.as_mut().unwrap().prefix;
+            for id in output.proposal[..accepted]
+                .iter()
+                .copied()
+                .chain([bonus])
+                .take(left)
+            {
+                // The new bonus token gets its KV row on the next pass.
+                prefix.push(anchor);
                 if id == EOS || !emit(id)? {
                     return Ok(());
+                }
+                if !seen.is_empty() {
+                    seen[id as usize] = true;
                 }
                 pos += 1;
                 left -= 1;
                 anchor = id;
-                if !accepted {
-                    break;
-                }
             }
         }
         Ok(())
