@@ -227,13 +227,14 @@ struct ActiveTiles {
 // Use the same split-K order for a full projection and individual Q8 candidates.
 template <bool six>
 __device__ __forceinline__ void partial(const uint4 *packed, const B *x, float *c,
-                                         int tiles, int group, int k) {
+                                         int tiles, int row, int k) {
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int base = row / 16 * k + row % 8 * 4 + lane % 4;
   const unsigned *in = (const unsigned *)(x + lane % 4 * 2);
 #pragma unroll 1
   for (int j = warp; j < k / 32; j += 8) {
     unsigned a[2][4];
-    fragment<six>(packed, tiles * k, group * k + j * 32 + lane, a);
+    fragment<six>(packed, tiles * k, base + j * 32, a);
     mma16816(c, a[0], in[j * 16], in[j * 16 + 4]);
     mma16816(c, a[1], in[j * 16 + 8], in[j * 16 + 12]);
   }
@@ -259,7 +260,7 @@ __global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
   float c[4] = {};
-  partial<six>(packed, x + (g % n) * k, c, gridDim.x, blockIdx.x, k);
+  partial<six>(packed, x + (g % n) * k, c, gridDim.x, row, k);
   __shared__ float4 sums[8][32];
   sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
   __syncthreads();
@@ -365,17 +366,19 @@ __global__ void collect(Predictions *p, const float *scores, const int *indices,
   if (t < 64) atomicExch(active->until + id / 16, active->step + 33);
 }
 
+// Each four-lane group gathers a different candidate. A single warp now
+// scores eight rows while keeping the same Q8 dot products and reduction order.
 __global__ void rescore(const uint4 *head, const B *x, float *s, const int *ids) {
-  int tok = blockIdx.y, id = ids[tok * 32000 + blockIdx.x];
-  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int tok = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int g = lane / 4, id = ids[tok * 32000 + blockIdx.x * 8 + g];
   float c[4] = {};
-  partial<false>(head, x + tok * hidden, c, vocab / 16, id / 16, hidden);
-  __shared__ float sums[8];
-  if (lane == id % 8 * 4) sums[warp] = id % 16 < 8 ? c[0] : c[2];
+  partial<false>(head, x + tok * hidden, c, vocab / 16, id, hidden);
+  __shared__ float sums[8][8];
+  if (lane % 4 == 0) sums[warp][g] = id % 16 < 8 ? c[0] : c[2];
   __syncthreads();
-  if (!threadIdx.x) {
-    float value = sums[0];
-    for (int i = 1; i < 8; i++) value += sums[i];
+  if (!warp && lane % 4 == 0) {
+    float value = sums[0][g];
+    for (int i = 1; i < 8; i++) value += sums[i][g];
     s[tok * vocab + id] = value;
   }
 }
@@ -395,7 +398,7 @@ static void score_vocab(const uint4 *head, const unsigned *head4, const B *x, fl
     screen4<<<vocab / 16, 128, 0, stream>>>(head4, buf, s, active);
     shortlist(s, tmp, n);
     int *ids = tmp + shortlist_offset;
-    rescore<<<dim3(128, n), 256, 0, stream>>>(head, x, s, ids);
+    rescore<<<dim3(16, n), 256, 0, stream>>>(head, x, s, ids);
     select_rows<<<dim3(1, n), 128, 0, stream>>>(s, ids, ids, 128, vocab);
   } else {
     if (active)

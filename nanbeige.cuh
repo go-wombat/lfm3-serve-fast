@@ -49,17 +49,26 @@ __global__ void matvec(const U *w, const B *x, Out *y, int k) {
   if (!t) y[row] = Out(acc);
 }
 
-__global__ void norm(B *x, const B *add, const float *w, B *out) {
+__global__ void norm(B *x, const B *__restrict__ add, const float *__restrict__ w, B *out) {
   int base = blockIdx.x * hidden;
+  // Keep the residual in registers. The final norm writes back into x.
+  B values[hidden / 256];
   float a = 0;
-  for (int j = threadIdx.x; j < hidden; j += 256) {
-    if (add) x[base + j] += add[base + j];
-    float v = x[base + j];
-    a += v * v;
+  for (int i = 0; i < hidden / 256; i++) {
+    int j = base + threadIdx.x + 256 * i;
+    B v = x[j];
+    if (add) {
+      v += add[j];
+      x[j] = v;
+    }
+    values[i] = v;
+    a += float(v) * float(v);
   }
   float scale = rsqrtf(sum(a) / hidden + 1e-5f);
-  for (int j = threadIdx.x; j < hidden; j += 256)
-    out[base + j] = B(float(x[base + j]) * scale) * B(w[j]);
+  for (int i = 0; i < hidden / 256; i++) {
+    int j = threadIdx.x + 256 * i;
+    out[base + j] = B(float(values[i]) * scale) * B(w[j]);
+  }
 }
 
 // In the official GGUF the two halves of each rotary pair are interleaved.
