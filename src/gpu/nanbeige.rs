@@ -40,8 +40,7 @@ impl Matrix {
         }
         let raw = Buf::load(f.tensor(name, &[input, output], ty)?)?;
         let data = if packed {
-            let size = input * output;
-            let buf = Buf::new(size / 32 * if ty == 14 { 28 } else { 34 })?;
+            let buf = Buf::new(raw.1)?;
             check(unsafe { df_pack(raw.0, buf.0, ty, output as i32, input as i32) })?;
             buf
         } else {

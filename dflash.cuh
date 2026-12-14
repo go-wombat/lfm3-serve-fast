@@ -16,11 +16,13 @@ __global__ void pack(const U *src, unsigned *packed, int k) {
     if constexpr (six) {
       const U *b = src + first / 256 * 210;
       int h = j / 128 % 2, g = j / 32 % 4;
-      // One half scale and two signed subgroup factors per 32 weights.
+      // Keep one FP16 scale per 256 weights and one signed factor per 16.
       if (lane % 4 == z && z < 2) {
-        unsigned d = *reinterpret_cast<const unsigned short *>(b + 208);
-        unsigned s = *reinterpret_cast<const unsigned short *>(b + 192 + j / 16 % 16);
-        packed[3 * count + i / 4 * 2 + z] = d | (s << 16);
+        auto *factors = reinterpret_cast<unsigned short *>(packed + 3 * count);
+        factors[i / 4 * 2 + z] = *reinterpret_cast<const unsigned short *>(b + 192 + j / 16 % 16);
+        if (col % 256 == 0)
+          factors[count / 2 + i / 256 * 16 + lane / 4 * 2 + z] =
+              *reinterpret_cast<const unsigned short *>(b + 208);
       }
       for (int u = 0; u < 4; u++) {
         int l = j % 32 + lane % 4 * 2 + u / 2 * 8 + u % 2;
@@ -70,8 +72,11 @@ __device__ __forceinline__ void fragment(const uint4 *packed, int count,
     int off = i / 4 * 2 + z % 2;
     float d;
     if constexpr (six) {
-      unsigned m = words[3 * count + off];
-      d = __half2float(__ushort_as_half(m & 65535)) * (signed char)(m >> (16 + z / 2 * 8));
+      const unsigned *meta = words + 3 * count;
+      unsigned factors = meta[i / 4], scales = meta[count / 4 + i / 256 * 8 + i % 32 / 4];
+      int shift = 16 * (z % 2);
+      d = __half2float(__ushort_as_half((scales >> shift) & 65535)) *
+          (signed char)(factors >> (shift + 8 * (z / 2)));
     } else {
       d = __half2float(((const half *)(packed + count))[off]);
     }
@@ -105,8 +110,18 @@ __global__ void expand(const uint4 *packed, unsigned *out, int k) {
       out[((row + b % 2 * 8) * k + col + j * 16 + b / 2 * 8) / 2] = a[j][b];
 }
 
-template <bool six, typename T>
-__global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n) {
+template <bool six, bool draft = false, typename T>
+__global__ void tile(const uint4 *packed, const B *x, T *y, int k, int n,
+                     const int *active = nullptr) {
+  if constexpr (draft) {
+    // Keep common pieces and the tokenizer tail, plus recent target candidates.
+    constexpr int keep = 16384 / 16;
+    if (blockIdx.x >= keep && blockIdx.x < vocab / 16 - keep && !active[blockIdx.x]) {
+      if (threadIdx.x < 128)
+        y[threadIdx.x / 16 * vocab + blockIdx.x * 16 + threadIdx.x % 16] = T(-INFINITY);
+      return;
+    }
+  }
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   int g = lane / 4, t = lane % 4, row = blockIdx.x * 16 + g;
   float c[4] = {};
@@ -156,6 +171,13 @@ extern "C" int df_linear(const uint4 *w, int type, const B *x, B *y, B *tmp,
   return audio_mm(tmp, x, y, rows, k, n);
 }
 
+struct Work {
+  B ctx[1024 * hidden], k[1024 * 1024], v[1024 * 1024];
+  B x[8 * hidden], u[8 * hidden], q[8 * 6144], delta[8 * 768];
+  B a[8 * 10752], b[8 * 10752];
+  float parts[8 * 48 * 16 * 130];
+  int active[vocab / 16];
+};
 struct Choice { int token; float value; };
 struct Predictions {
   Choice target[8][128], draft[7][16];
@@ -166,16 +188,18 @@ struct Request {
   float temperature, draws[7];
 };
 
-__global__ void collect(Predictions *p, const float *scores, const int *indices) {
+__global__ void collect(Predictions *p, const float *scores, const int *indices, int *active) {
   int r = blockIdx.x, t = threadIdx.x;
   int id = indices[r * 32000 + shortlist_offset + t];
   p->target[r][t] = {id, scores[r * vocab + id]};
+  if (t < 64) atomicExch(active + id / 16, 1);
 }
 extern "C" void df_head(const uint4 *head, const B *x, float *s, int *tmp,
-                        Predictions *p, int n) {
+                        Predictions *p, int n, Work *d) {
   tile<false><<<vocab / 16, 256, 0, stream>>>(head, x, s, hidden, n);
   shortlist(s, tmp, n);
-  collect<<<n, 128, 0, stream>>>(p, s, tmp);
+  if (n == 1) cudaMemsetAsync(d->active, 0, sizeof(d->active), stream);
+  collect<<<n, 128, 0, stream>>>(p, s, tmp, d->active);
 }
 
 __global__ void prepare(const Request *r, int *ids) {
@@ -267,12 +291,6 @@ struct Model {
   B *fc, *ctx_norm, *norm, *project, *pred, *succ;
   Layer layers[5];
 };
-struct Work {
-  B ctx[1024 * hidden], k[1024 * 1024], v[1024 * 1024];
-  B x[8 * hidden], u[8 * hidden], q[8 * 6144], delta[8 * 768];
-  B a[8 * 10752], b[8 * 10752];
-  float parts[8 * 48 * 16 * 130];
-};
 extern "C" size_t df_bytes() { return sizeof(Work); }
 
 // Only the five large draft projections use low precision. The target
@@ -348,7 +366,7 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
   if (draft) {
     spark::norm<<<8, 256, 0, stream>>>(d->x, m->norm, d->u, hidden);
     CHECK(audio_mm(m->project, d->u, d->a, 256, hidden, 8));
-    tile<false><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8);
+    tile<false, true><<<vocab / 16, 256, 0, stream>>>(head, d->u, s, hidden, 8, d->active);
     shortlist(s, tmp, 8);
     walk<<<1, 512, 0, stream>>>(r, m->pred, m->succ, d->a, s, tmp, ids, p);
   }

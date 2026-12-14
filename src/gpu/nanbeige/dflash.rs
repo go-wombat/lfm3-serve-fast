@@ -41,7 +41,7 @@ extern "C" {
         request: P,
         predictions: P,
     ) -> i32;
-    fn df_head(w: P, x: P, scores: P, indices: P, result: P, n: i32);
+    fn df_head(w: P, x: P, scores: P, indices: P, result: P, n: i32, work: P);
     fn download(dst: P, src: P, n: usize) -> i32;
 }
 
@@ -49,6 +49,7 @@ pub(super) struct DFlash {
     _weights: Vec<Buf>,
     ptr: Vec<P>,
     kv: Vec<Buf>,
+    prefix: Vec<u32>,
     taps: Buf,
     work: Buf,
     request: Buf,
@@ -123,6 +124,7 @@ impl DFlash {
             ptr: weights.iter().map(|w| w.0).collect(),
             _weights: weights,
             kv,
+            prefix: Vec::new(),
             taps: Buf::new(5 * CHUNK * HIDDEN * 2)?,
             work: Buf::new(unsafe { df_bytes() })?,
             request: Buf::new(size_of::<Request>())?,
@@ -168,7 +170,15 @@ impl DFlash {
         self.run(e, self.taps.0, n)?;
         if predict {
             let x = e.x.0.byte_add((n as usize - 1) * HIDDEN * 2);
-            df_head(e.head.0, x, e.scores.0, e.indices.0, self.result.0, 1);
+            df_head(
+                e.head.0,
+                x,
+                e.scores.0,
+                e.indices.0,
+                self.result.0,
+                1,
+                self.work.0,
+            );
         }
         Ok(())
     }
@@ -176,7 +186,15 @@ impl DFlash {
     unsafe fn cycle(&self, e: &Nanbeige) -> Result<()> {
         self.run(e, null_mut(), 8)?;
         e.forward(8, false)?;
-        df_head(e.head.0, e.x.0, e.scores.0, e.indices.0, self.result.0, 8);
+        df_head(
+            e.head.0,
+            e.x.0,
+            e.scores.0,
+            e.indices.0,
+            self.result.0,
+            8,
+            self.work.0,
+        );
         Ok(())
     }
 }
@@ -266,8 +284,15 @@ impl Nanbeige {
                 seen[id as usize] = true;
             }
         }
+        // Both KV caches retain the last prompt. Recompute the final token for logits.
+        let prefix = &mut self.draft.as_mut().unwrap().prefix;
+        let offset = prefix
+            .iter()
+            .zip(&ids[..ids.len() - 1])
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix.clear();
         self.resize(ids.len() + 8)?;
-        self.pos.zero()?;
         let mut output = Predictions {
             target: [[Choice::default(); 128]; 8],
             draft: [[Choice::default(); 16]; 7],
@@ -275,7 +300,12 @@ impl Nanbeige {
         };
         let result = self.draft.as_ref().unwrap().result.0;
         unsafe {
-            let mut chunks = ids.chunks(CHUNK).peekable();
+            check(upload(
+                self.pos.0,
+                (&(offset as i32) as *const i32).cast(),
+                4,
+            ))?;
+            let mut chunks = ids[offset..].chunks(CHUNK).peekable();
             while let Some(chunk) = chunks.next() {
                 check(upload(
                     self.ids.0,
@@ -290,6 +320,7 @@ impl Nanbeige {
                 size_of_val(&output.target[0]),
             ))?;
         }
+        self.draft.as_mut().unwrap().prefix.extend_from_slice(ids);
         let mut anchor = draw(distribution(&mut output.target[0], s, &seen));
         if anchor == EOS || !emit(anchor)? {
             return Ok(());
