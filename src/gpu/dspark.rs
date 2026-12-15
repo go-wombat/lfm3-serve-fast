@@ -278,12 +278,6 @@ impl Engine {
                 left -= last;
                 anchor = out[last - 1];
                 if last < n {
-                    // Rejected KV rows are overwritten. Restore the seven live convolution rows.
-                    for (l, b) in self.layers.iter().zip(&self.cache.states) {
-                        if matches!(l.op, Op::Conv { .. }) {
-                            check(copy_state(b.0, b.0.byte_add((7 + last) * 4096), 7 * 4096))?
-                        }
-                    }
                     advance(self.pos.0, last as i32 - n as i32);
                 }
             }

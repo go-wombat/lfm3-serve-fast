@@ -771,45 +771,47 @@ extern "C" void silu(B *g, const B *u, int elements) {
 // Only the first tile reads the previous chunk. It also owns the state
 // update, so later tiles can run independently using six rows of overlap.
 __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
-                            int verify) {
+                            int verify, const int *pos, int skip) {
   int j = blockIdx.x * 128 + threadIdx.x, start = blockIdx.y * 16;
+  // DSpark keeps seven history rows plus up to eight proposals. Rewinding
+  // the position selects the accepted prefix without copying any state.
+  int first = pos ? *pos + skip : 0;
   B h[7], f[7];
   for (int i = 0; i < 7; i++) {
     if (!start)
-      h[i] = state[i * 2048 + j];
+      h[i] = state[((first + i) & 15) * 2048 + j];
     else {
       const B *p = x + (start - 7 + i) * 6144 + j;
       h[i] = p[0] * p[4096];
     }
     f[i] = B(w[j * 7 + i]);
   }
-  if (verify)
-    for (int i = 0; i < 7; i++)
-      state[(7 + i) * 2048 + j] = h[i];
   for (int t = start; t < min(start + 16, n); t++) {
     const B *p = x + t * 6144 + j;
     for (int i = 0; i < 6; i++)
       h[i] = h[i + 1];
     h[6] = p[0] * p[4096];
     if (verify)
-      state[(14 + t) * 2048 + j] = h[6];
+      state[((first + 7 + t) & 15) * 2048 + j] = h[6];
     float a = 0;
     for (int i = 0; i < 7; i++)
       a += (n == 1 || verify) ? float(h[i] * f[i]) : float(h[i]) * float(f[i]);
     y[t * 2048 + j] = p[2048] * B(a);
   }
-  if (!start)
+  if (!start && !verify)
     for (int i = 0; i < 7; i++) {
       if (n > 16) {
         const B *p = x + (n - 7 + i) * 6144 + j;
         h[i] = p[0] * p[4096];
       }
-      state[i * 2048 + j] = h[i];
+      int row = pos ? (first + n + i) & 15 : i;
+      state[row * 2048 + j] = h[i];
     }
 }
-extern "C" void conv(const B *x, const float *w, B *state, B *y, int n, bool verifying) {
-  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(x, w, state, y, n,
-                                                           verifying);
+extern "C" void conv(const B *x, const float *w, B *state, B *y, int n,
+                     bool verifying, const int *pos, int skip) {
+  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(
+      x, w, state, y, n, verifying, pos, skip);
 }
 
 __global__ void rotary(B *q, const B *k, const B *v, const float *qw,

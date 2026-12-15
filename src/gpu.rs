@@ -47,7 +47,7 @@ extern "C" {
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32, verify: bool) -> i32;
     fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
     fn silu(g: P, u: P, n: i32);
-    fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool);
+    fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool, pos: P, skip: i32);
     fn attention(
         q: P,
         k: P,
@@ -478,7 +478,7 @@ impl Engine {
                         return Buf::virtual_kv(2048 * capacity);
                     }
                     Buf::new(match l.op {
-                        Op::Conv { .. } => (if self.draft.is_some() { 22 } else { 7 }) * 2048 * 2,
+                        Op::Conv { .. } => (if self.draft.is_some() { 16 } else { 7 }) * 2048 * 2,
                         Op::Att { local, .. } => 2048 * if local { RING } else { capacity },
                     })
                 })
@@ -519,7 +519,8 @@ impl Engine {
                     (offset - WINDOW) * 1024 % (state.1 / 2),
                 )
             } else {
-                (state, 1, 7 * 4096, 0)
+                let row = if self.draft.is_some() { offset % 16 } else { 0 };
+                (state, 1, 7 * 4096, row * 4096)
             }
         });
         let extra = self
@@ -598,7 +599,8 @@ impl Engine {
                     output,
                 } => {
                     proj(input, y, a, 2048, 6144)?;
-                    conv(a, filter.0, state.0, z, n, verify);
+                    let pos = self.draft.as_ref().map_or(null_mut(), |_| self.pos.0);
+                    conv(a, filter.0, state.0, z, n, verify, pos, skip);
                     if last && matches!(output_kind, Output::CacheOnly) {
                         break;
                     }
