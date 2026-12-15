@@ -171,31 +171,85 @@ __global__ void pickbest(const float *s, const int *ids, int *id, int *pos,
       *pos += n;
   }
 }
+// Score 16 vocabulary rows against up to eight positions. Four warps split K.
+__global__ void rank_mma(const U *codes, const float *scale, const B *x,
+                         float *s, int n) {
+  constexpr int W = 4;
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4,
+      t = lane % 4, row = blockIdx.x * 16 + g;
+  float c[4] = {};
+  for (int j = warp * 16; j < 512; j += 16 * W) {
+    unsigned short q[4];
+    for (int h = 0; h < 2; h++)
+      for (int u = 0; u < 2; u++)
+        q[h + 2 * u] = *(const unsigned short *)(codes + (row + h * 8) * 512 +
+                                                 j + 2 * t + 8 * u);
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+      unsigned a[4];
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        unsigned z = q[i] >> (2 * p);
+        // Each two-bit code selects the BF16 bytes of -3, -1, 1 or 3.
+        a[i] =
+            __byte_perm(0xbf80c040u, 0x40403f80u, 0x1010 + (z & 0x303) * 0x22);
+      }
+      auto f = (const unsigned *)(x + (g % n) * 2048 + p * 512 + j + 2 * t);
+      mma16816(c, a, f[0], f[4]);
+    }
+  }
+  __shared__ float4 sums[W][32];
+  sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+  __syncthreads();
+  if (!warp) {
+    float4 v = sums[0][lane];
+    for (int i = 1; i < W; i++) {
+      auto u = sums[i][lane];
+      v.x += u.x;
+      v.y += u.y;
+      v.z += u.z;
+      v.w += u.w;
+    }
+    if (2 * t < n) {
+      s[2 * t * 128000 + row] = v.x * scale[row];
+      s[2 * t * 128000 + row + 8] = v.z * scale[row + 8];
+    }
+    if (2 * t + 1 < n) {
+      s[(2 * t + 1) * 128000 + row] = v.y * scale[row];
+      s[(2 * t + 1) * 128000 + row + 8] = v.w * scale[row + 8];
+    }
+  }
+}
+
 extern "C" void multihead(const U *w, const U *codes, const float *scale,
                           const B *x, float *s, int *tmp, int *id, int *pos,
                           int n) {
-  switch (n) {
-  case 2:
-    rank_block<2><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 3:
-    rank_block<3><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 4:
-    rank_block<4><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 5:
-    rank_block<5><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 6:
-    rank_block<6><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 7:
-    rank_block<7><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
-  case 8:
-    rank_block<8><<<8000, 128, 0, stream>>>(codes, scale, x, s);
-    break;
+  if (fast_verify) {
+    rank_mma<<<8000, 128, 0, stream>>>(codes, scale, x, s, n);
+  } else {
+    switch (n) {
+    case 2:
+      rank_block<2><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 3:
+      rank_block<3><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 4:
+      rank_block<4><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 5:
+      rank_block<5><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 6:
+      rank_block<6><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 7:
+      rank_block<7><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    case 8:
+      rank_block<8><<<8000, 128, 0, stream>>>(codes, scale, x, s);
+      break;
+    }
   }
 
   int *a = tmp, *b = tmp + 16000;
