@@ -258,7 +258,9 @@ extern "C" void spark_start(int *id, int start, int pos, int anchor) {
   init_ids<<<1, 32, 0, stream>>>(id, start, pos, anchor);
 }
 __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
-                     float *s) {
+                     float *s, const int *stop) {
+  if (stop && *stop)
+    return;
   int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4, j = threadIdx.x % 32;
   a += (*id) * 256;
   const float *scales = (const float *)((const U *)b + 32000 * 256);
@@ -282,7 +284,22 @@ __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
       s[r + h] = float(B(v * scales[r + h]) + logits[r + h]);
   }
 }
-__global__ void choose(const float *s, const long long *map, int *id) {
+struct Schedule {
+  float probability, expected, best;
+  int width;
+};
+
+__device__ float cost(int r, bool fast) {
+  const float c[] = {5.85f, 6.4f, 7.02f, 7.61f, 8.43f, 9.43f, 10.02f};
+  return fast && r ? 6.f + .15f * r : c[r];
+}
+
+__global__ void choose(const float *s, const long long *map, int *id, int r,
+                       const B *x, const B *mark, const B *w, const B *b,
+                       Schedule *state, bool fast) {
+  if (r && id[10])
+    return;
+  __shared__ float part[8];
   int j = threadIdx.x;
   float best = -INFINITY;
   int idx = 0;
@@ -291,6 +308,15 @@ __global__ void choose(const float *s, const long long *map, int *id) {
       best = s[i];
       idx = i;
     }
+  // Evaluate this position's confidence alongside the argmax.
+  if (j < 256) {
+    float a = float(mark[id[2 + r] * 256 + j]) * float(w[2048 + j]);
+    for (int k = j; k < 2048; k += 256)
+      a += float(x[r * 2048 + k]) * float(w[k]);
+    a = warp_sum(a);
+    if (!(j % 32))
+      part[j / 32] = a;
+  }
   __shared__ float v[32];
   __shared__ int ix[32];
   float m = maxwarp(best);
@@ -303,32 +329,31 @@ __global__ void choose(const float *s, const long long *map, int *id) {
   if (j < 32) {
     float top = maxwarp(v[j]);
     int i = __reduce_min_sync(~0u, v[j] == top ? ix[j] : 32000);
-    if (!j)
-      *id = i + map[i];
-  }
-}
-__global__ void confidence(const B *x, const B *mark, const B *w, const B *b,
-                           int *id, bool fast) {
-  int j = threadIdx.x;
-  float p = 1, e = 1, best = 0;
-  int n = 2;
-  for (int r = 0; r < 7; r++) {
-    float a = float(mark[id[2 + r] * 256 + j]) * float(w[2048 + j]);
-    for (int k = j; k < 2048; k += 256)
-      a += float(x[r * 2048 + k]) * float(w[k]);
-    p /= 1 + expf(-sum(a) - float(*b));
-    e += p;
-    // MMA verifies several positions at nearly the same cost.
-    float c[] = {5.85f, 6.4f, 7.02f, 7.61f, 8.43f, 9.43f, 10.02f};
-    float cost = fast && r ? 6.f + .15f * r : c[r];
-    float speed = e / cost;
-    if (speed > best) {
-      best = speed;
-      n = r + 2;
+    float z = warp_sum(j < 8 ? part[j] : 0.f);
+    if (!j) {
+      id[3 + r] = i + map[i];
+      Schedule a = r ? *state : Schedule{1, 1, 0, 2};
+      a.probability /= 1 + expf(-z - float(*b));
+      a.expected += a.probability;
+      float speed = a.expected / cost(r, fast);
+      if (speed > a.best) {
+        a.best = speed;
+        a.width = r + 2;
+      }
+      *state = a;
+      // Even if all future conditional probabilities are one, each
+      // extra position adds at most the current prefix probability.
+      float bound = a.expected;
+      for (int k = r + 1; k < 7; ++k) {
+        bound += a.probability;
+        if (bound / cost(k, fast) > a.best) {
+          id[10] = 0;
+          return;
+        }
+      }
+      id[10] = a.width;
     }
   }
-  if (!j)
-    id[10] = n;
 }
 
 struct Layer {
@@ -344,6 +369,7 @@ struct Work {
       k[128 * 512], v[128 * 512], a[7 * 6144], b[7 * 6144], logits[7 * 32000];
   float parts[112 * 128 * 130], scores[32000], sc[128];
   unsigned tmp[128 * 8192 / 4];
+  Schedule schedule;
 };
 extern "C" size_t spark_bytes() { return sizeof(Work); }
 enum class Pass : int { Draft, Prefill, GlobalOnly };
@@ -420,11 +446,10 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     mm(m->head, d->u, d->logits, 7, 2048, 32000);
     for (int j = 0; j < 7; j++) {
       bias<<<2000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
-                                     id + 2 + j, d->scores);
-      choose<<<1, 1024, 0, stream>>>(d->scores, m->map, id + 3 + j);
+                                     id + 2 + j, d->scores, j ? id + 10 : nullptr);
+      choose<<<1, 1024, 0, stream>>>(d->scores, m->map, id, j, d->u, m->m1,
+                                     m->cw, m->cb, &d->schedule, fast_verify);
     }
-    confidence<<<1, 256, 0, stream>>>(d->u, m->m1, m->cw, m->cb, id,
-                                      fast_verify);
   }
   return cudaPeekAtLastError();
 }

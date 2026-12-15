@@ -234,6 +234,7 @@ extern "C" void embed_speech(const B *table, const long long *ids, B *out) {
 // Fit the same four-level INT2 ranking table as the original QAD server.
 // Only 128 selected rows are read from the GPU Q6_K vocabulary per token.
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 __global__ void pack(const U *w, U *codes, float *scale) {
   int t = threadIdx.x, r = blockIdx.x;
   float v[8], ss = 0;

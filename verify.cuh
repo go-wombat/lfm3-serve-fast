@@ -1,18 +1,21 @@
 // Verify up to eight positions together. Eight warps split the reduction
 // over K and share one 16-row output tile. Weights keep their Q4 layout.
-template <int K, int W>
-__global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
+template <int K, int W, bool Fused>
+__device__ __forceinline__ void narrow_tile(const U *gate, const U *up,
+                                            const B *x, B *y, int rows, int n) {
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4,
       t = lane % 4;
-  int row = blockIdx.x * 16 + g;
-  const half *scale = (const half *)(w + rows * K / 2);
+  // Pair the same eight channels of gate and up in one MMA tile.
+  int row = blockIdx.x * (Fused ? 8 : 16) + g;
   float c[4] = {};
 #pragma unroll (K == 7680 ? 4 : 2)
   for (int j = warp; j < K / 32; j += W) {
     unsigned a[2][4];
 #pragma unroll
     for (int h = 0; h < 2; h++) {
-      int i = (row + h * 8) * K / 32 + j;
+      const U *w = Fused && h ? up : gate;
+      const half *scale = (const half *)(w + rows * K / 2);
+      int i = (row + (Fused ? 0 : h * 8)) * K / 32 + j;
       unsigned z = ((const unsigned *)w)[4 * i + t];
       float d = scale[i];
       if constexpr (K == 7680) {
@@ -54,15 +57,44 @@ __global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
       s.z += v.z;
       s.w += v.w;
     }
-    if (2 * t < n) {
-      y[2 * t * rows + row] = B(s.x);
-      y[2 * t * rows + row + 8] = B(s.z);
-    }
-    if (2 * t + 1 < n) {
-      y[(2 * t + 1) * rows + row] = B(s.y);
-      y[(2 * t + 1) * rows + row + 8] = B(s.w);
+    if constexpr (Fused) {
+      // Preserve the BF16 rounding of both projections and SiLU.
+      if (2 * t < n) {
+        float v = float(B(s.x));
+        y[2 * t * rows + row] = B(v / (1 + expf(-v))) * B(s.z);
+      }
+      if (2 * t + 1 < n) {
+        float v = float(B(s.y));
+        y[(2 * t + 1) * rows + row] = B(v / (1 + expf(-v))) * B(s.w);
+      }
+    } else {
+      if (2 * t < n) {
+        y[2 * t * rows + row] = B(s.x);
+        y[2 * t * rows + row + 8] = B(s.z);
+      }
+      if (2 * t + 1 < n) {
+        y[(2 * t + 1) * rows + row] = B(s.y);
+        y[(2 * t + 1) * rows + row + 8] = B(s.w);
+      }
     }
   }
+}
+
+template <int K, int W>
+__global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
+  narrow_tile<K, W, false>(w, nullptr, x, y, rows, n);
+}
+
+__global__ void gate_up(const U *gate, const U *up, const B *x, B *y, int rows,
+                        int n) {
+  narrow_tile<2048, 8, true>(gate, up, x, y, rows, n);
+}
+
+extern "C" bool fused_ff(const U *gate, const U *up, const B *x, B *out, int n) {
+  if (!fast_verify || n < 3)
+    return false;
+  gate_up<<<7680 / 8, 256, 0, stream>>>(gate, up, x, out, 7680, n);
+  return true;
 }
 
 // Reuse each activation across two output rows while preserving the
@@ -236,6 +268,75 @@ __global__ void rank_mma(const U *codes, const float *scale, const B *x,
   }
 }
 
+// Use a coarse histogram only to discard scores below the winning bin.
+// Stable compaction keeps the original order of ties for the exact sort.
+__global__ void top_rows(const float *score, const int *in, int *out, int n) {
+  using Small = cub::BlockRadixSort<float, 128, 2, int>;
+  using Large = cub::BlockRadixSort<float, 128, 8, int>;
+  using Scan = cub::BlockScan<int, 128, cub::BLOCK_SCAN_WARP_SCANS>;
+  __shared__ union {
+    Small::TempStorage small;
+    Large::TempStorage large;
+    Scan::TempStorage scan;
+  } tmp;
+  __shared__ int hist[128], last, count, ids[256];
+  __shared__ float vals[256];
+  int t = threadIdx.x;
+  score += blockIdx.y * 128000;
+  if (in)
+    in += blockIdx.y * 32000;
+  out += blockIdx.y * 32000 + blockIdx.x * 128;
+  hist[t] = 0;
+  __syncthreads();
+  float key[8];
+  int id[8], bin[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    int r = blockIdx.x * 1024 + t * 8 + j;
+    id[j] = r < n ? (in ? in[r] : r) : 0;
+    key[j] = r < n ? score[id[j]] : -INFINITY;
+    // Sixteen bins per power of two, with outliers in the edge bins.
+    bin[j] = max(0, min(127, (__float_as_int(key[j]) >> 19) - 124 * 16));
+    atomicAdd(&hist[bin[j]], 1);
+  }
+  __syncthreads();
+  int h = hist[127 - t], before;
+  Scan(tmp.scan).ExclusiveSum(h, before);
+  if (before < 128 && before + h >= 128) {
+    last = 127 - t;
+    count = before + h;
+  }
+  __syncthreads();
+  if (count > 256) {
+    Large(tmp.large).SortDescendingBlockedToStriped(key, id);
+    out[t] = id[0];
+    return;
+  }
+  int keep = 0, base;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    keep += bin[j] >= last;
+  Scan(tmp.scan).ExclusiveSum(keep, base);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (bin[j] >= last) {
+      ids[base] = id[j];
+      vals[base++] = key[j];
+    }
+  }
+  __syncthreads();
+  float x[2];
+  int ix[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int i = t * 2 + j;
+    x[j] = i < count ? vals[i] : -INFINITY;
+    ix[j] = i < count ? ids[i] : 0;
+  }
+  Small(tmp.small).SortDescendingBlockedToStriped(x, ix);
+  out[t] = ix[0];
+}
+
 extern "C" void multihead(const U *w, const U *codes, const float *scale,
                           const B *x, float *s, int *tmp, int *id, int *pos,
                           int n) {
@@ -268,10 +369,10 @@ extern "C" void multihead(const U *w, const U *codes, const float *scale,
   }
 
   int *a = tmp, *b = tmp + 16000;
-  select_rows<<<dim3(125, n), 128, 0, stream>>>(s, nullptr, a, 128000);
-  select_rows<<<dim3(16, n), 128, 0, stream>>>(s, a, b, 16000);
-  select_rows<<<dim3(2, n), 128, 0, stream>>>(s, b, a, 2048);
-  select_rows<<<dim3(1, n), 128, 0, stream>>>(s, a, b, 256);
+  top_rows<<<dim3(125, n), 128, 0, stream>>>(s, nullptr, a, 128000);
+  top_rows<<<dim3(16, n), 128, 0, stream>>>(s, a, b, 16000);
+  top_rows<<<dim3(2, n), 128, 0, stream>>>(s, b, a, 2048);
+  top_rows<<<dim3(1, n), 128, 0, stream>>>(s, a, b, 256);
   rescore<<<dim3(128, n), 256, 0, stream>>>(w, x, b, s);
   pickbest<<<n, 128, 0, stream>>>(s, b, id, pos, n);
 }

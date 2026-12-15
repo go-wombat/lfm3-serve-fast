@@ -46,6 +46,7 @@ extern "C" {
     fn scratch_bytes(n: i32) -> usize;
     fn linear(w: P, x: P, y: P, tmp: P, n: i32, k: i32, rows: i32, verify: bool) -> i32;
     fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
+    fn fused_ff(gate: P, up: P, x: P, out: P, n: i32) -> bool;
     fn silu(g: P, u: P, n: i32);
     fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool, pos: P, skip: i32);
     fn attention(
@@ -651,9 +652,11 @@ impl Engine {
                 op.add(z, null_mut(), y, tmp, n);
             }
             residual_norm(y, l.after.0, x, l.ff.0, n);
-            proj(&l.gate, y, a, 2048, 7680)?;
-            proj(&l.up, y, b, 2048, 7680)?;
-            silu(a, b, n * 7680);
+            if !verify || !fused_ff(l.gate.0, l.up.0, y, a, n) {
+                proj(&l.gate, y, a, 2048, 7680)?;
+                proj(&l.up, y, b, 2048, 7680)?;
+                silu(a, b, n * 7680);
+            }
             proj(&l.down, a, y, 7680, 2048)?;
             if let Some(((_, ff), tmp)) = extra {
                 ff.add(a, null_mut(), y, tmp, n);
