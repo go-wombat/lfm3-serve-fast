@@ -17,6 +17,11 @@ using B = __nv_bfloat16;
 using U = unsigned char;
 // Set once when the optional draft model loads.
 static bool fast_verify = false, fast_draft = false, nvfp4 = false;
+static bool tree_verify = false;
+static bool narrow_verify(int n) {
+  // Keep the same rounding when a fork changes the next verification width.
+  return fast_verify && n >= (tree_verify ? 2 : 3);
+}
 static cudaStream_t stream;
 static cublasLtHandle_t blas;
 static cublasLtMatmulDescOpaque_t op;
@@ -353,8 +358,10 @@ extern "C" void remember(const int *ids, int n, int *seen) {
 struct TextDraws { float values[8]; };
 __global__ void sample_text_kernel(const float *scores, const int *ids, int *out,
                                    const int *seen, float penalty, float temp,
-                                   int k, float p, TextDraws draws, const int *proposals) {
+                                   int k, float p, TextDraws draws, const int *proposals,
+                                   bool branch) {
   int row = blockIdx.x;
+  bool sibling = branch && row + 1 == gridDim.x;
   scores += row * 128000;
   ids += row * 32000;
   out += row;
@@ -368,7 +375,7 @@ __global__ void sample_text_kernel(const float *scores, const int *ids, int *out
     // Row zero consumes the committed anchor. Later rows also see the
     // proposed prefix, which is valid only while all earlier tokens match.
     bool repeated = seen[id[0]];
-    for (int j = 1; j <= row; ++j) repeated |= proposals[j] == id[0];
+    for (int j = sibling ? row : 1; j <= row; ++j) repeated |= proposals[j] == id[0];
     if (repeated) x = x < 0 ? x * penalty : x / penalty;
   }
   float key[1] = {x};
@@ -385,16 +392,16 @@ __global__ void sample_text_kernel(const float *scores, const int *ids, int *out
   }
   int last = 0;
   while (last+1 < k && prob[last] < p*total) ++last;
-  float target = draws.values[row]*prob[last];
+  float target = draws.values[sibling ? 1 : row]*prob[last];
   int i = 0;
   while (i < last && prob[i] <= target) ++i;
   *out = tokens[i];
 }
 extern "C" void sample_text(const float *scores, const int *ids, int *out,
                             const int *seen, float penalty, float temp, int k, float p,
-                            const TextDraws *draws, const int *proposals, int rows) {
+                            const TextDraws *draws, const int *proposals, int rows, bool branch) {
   sample_text_kernel<<<rows,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,
-                                           penalty,temp,k,p,*draws,proposals);
+                                           penalty,temp,k,p,*draws,proposals,branch);
 }
 struct AudioTokens { unsigned ids[8]; };
 __global__ void mask_audio(float *s, AudioTokens tokens, int count) {
@@ -657,7 +664,7 @@ prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
 #endif
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows, bool verifying) {
-  if (verifying && fast_verify && n >= 3 && rows % 16 == 0) {
+  if (verifying && narrow_verify(n) && rows % 16 == 0) {
     if (k == 2048)
       narrow<2048, 8><<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
     else
@@ -771,7 +778,7 @@ extern "C" void silu(B *g, const B *u, int elements) {
 }
 // Only the first tile reads the previous chunk. It also owns the state
 // update, so later tiles can run independently using six rows of overlap.
-template <bool verify>
+template <bool verify, bool tree = false>
 __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
                             const int *pos, int skip) {
   int j = blockIdx.x * 128 + threadIdx.x, start = verify ? 0 : blockIdx.y * 16;
@@ -790,8 +797,10 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
   }
   for (int t = start; t < min(start + 16, n); t++) {
     const B *p = x + t * 6144 + j;
+    // The last row of a fork follows the anchor, just like row one.
     for (int i = 0; i < 6; i++)
-      h[i] = h[i + 1];
+      h[i] = tree && t == n - 1 ? state[((first + 2 + i) & 15) * 2048 + j]
+                                : h[i + 1];
     h[6] = p[0] * p[4096];
     if (verify)
       state[((first + 7 + t) & 15) * 2048 + j] = h[6];
@@ -811,8 +820,10 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
     }
 }
 extern "C" void conv(const B *x, const float *w, B *state, B *y, int n,
-                     bool verifying, const int *pos, int skip) {
-  if (verifying)
+                     bool verifying, const int *pos, int skip, bool branch) {
+  if (branch)
+    conv_kernel<true, true><<<16, 128, 0, stream>>>(x, w, state, y, n, pos, skip);
+  else if (verifying)
     conv_kernel<true><<<16, 128, 0, stream>>>(x, w, state, y, n, pos, skip);
   else
     conv_kernel<false><<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(
@@ -821,8 +832,9 @@ extern "C" void conv(const B *x, const float *w, B *state, B *y, int n,
 
 __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
                        const float *kw, B *kv, const int *pos, int cap,
-                       bool local) {
+                       bool local, bool branch) {
   int t = blockIdx.y, h = blockIdx.x, j = threadIdx.x, p = *pos + t;
+  int phase = branch && t + 1 == gridDim.y ? *pos + 1 : p;
   const B *x = h < 16 ? q + (t * 16 + h) * 128 : k + (t * 4 + h - 16) * 128;
   const float *w = h < 16 ? qw : kw;
   B *dest =
@@ -832,7 +844,7 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
   b = float(B(b * inv) * B(w[j + 64]));
   float theta = (!local && j >= 32)
                     ? 0.f
-                    : p * powf(local ? 10000.f : 1000000.f, -j / 64.f);
+                    : phase * powf(local ? 10000.f : 1000000.f, -j / 64.f);
   float c = float(B(cosf(theta))), s = float(B(sinf(theta)));
   dest[j] = B(a * c - b * s);
   dest[j + 64] = B(b * c + a * s);
@@ -845,11 +857,14 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
 // Schedule neighboring tokens on the same KV partition for L2 reuse.
 // A long-context warp loads each KV row once for four query heads.
 // Group query heads sharing a KV head in the same warp.
-template <int heads, bool full_block = false, int nq = 16, int nk = 4>
+template <int heads, bool full_block = false, int nq = 16, int nk = 4, bool tree = false>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
   int h = (blockIdx.x * 4 + threadIdx.x / 32) * heads, l = threadIdx.x % 32,
       p = *pos + (full_block ? gridDim.y - 1 : blockIdx.y);
+  bool sibling = tree && blockIdx.y + 1 == gridDim.y;
+  int physical = p;
+  if (sibling) p = *pos + 1;
   q += blockIdx.y * nq * 128;
   parts += blockIdx.y * nq * splits * 130;
   float x[heads][4], a[heads][4] = {}, m[heads], z[heads] = {};
@@ -860,7 +875,8 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
   }
   int first = local ? max(0, p - 255) : 0;
   for (int i = first + int(blockIdx.z); i <= p; i += splits) {
-    const B *k = kv + (local ? i % cap : i) * (nk * 128) + h / (nq / nk) * 128 + l;
+    int row = sibling && i == p ? physical : i;
+    const B *k = kv + (local ? row % cap : row) * (nk * 128) + h / (nq / nk) * 128 + l;
     float key[4], value[4];
     for (int j = 0; j < 4; j++) {
       key[j] = float(k[32 * j]);
@@ -933,8 +949,8 @@ __global__ void merge(const float *parts, const B *gate, B *y, int splits,
 extern "C" void attention(B *q, const B *k, const B *v, const B *g,
                           const float *qw, const float *kw, B *kv, B *y,
                           float *parts, const int *pos, int cap, int local,
-                          int n, bool verifying) {
-  rotary<<<dim3(20, n), 64, 0, stream>>>(q, k, v, qw, kw, kv, pos, cap, local);
+                          int n, bool verifying, bool branch) {
+  rotary<<<dim3(20, n), 64, 0, stream>>>(q, k, v, qw, kw, kv, pos, cap, local, branch);
   if (n > 1 && !verifying) {
     text_flash<64><<<dim3((n + 63) / 64, 16), 128, 0, stream>>>(
         q, kv, g, pos, local, y, n, cap);
@@ -942,9 +958,15 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
   bool tiled = fast_verify && verifying && !local && cap >= 8192 && n >= 2;
-  if (tiled)
+  if (tiled && branch)
+    text_flash<32, false, 16, 4, true, true><<<dim3(4, (n + 2) / 4 + 1, splits), 32, 0, stream>>>(
+        q, kv, nullptr, pos, false, nullptr, n, cap, parts);
+  else if (tiled)
     text_flash<32><<<dim3(4, (n + 3) / 4, splits), 32, 0, stream>>>(
         q, kv, nullptr, pos, false, nullptr, n, cap, parts);
+  else if (branch)
+    attend<2, false, 16, 4, true><<<dim3(2, n, splits), 128, 0, stream>>>(
+        q, kv, parts, pos, cap, local, splits);
   else if (local)
     attend<2><<<dim3(2, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                       true, splits);

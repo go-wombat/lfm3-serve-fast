@@ -266,6 +266,7 @@ __global__ void init_ids(int *id, int start, int pos, int anchor) {
     id[0] = start;
     id[1] = pos;
     id[2] = anchor;
+    id[11] = -1;
   }
   if (threadIdx.x < 6)
     id[3 + threadIdx.x] = 125033;
@@ -331,6 +332,7 @@ __device__ float cost(int r, bool fast) {
   return fast && r ? 6.f + .15f * r : c[r];
 }
 
+template <bool fork>
 __global__ void choose(const float *s, const long long *map, int *id, int r,
                        const B *x, const B *mark, const B *w, const B *b,
                        Schedule *state, bool fast, MarkovCache *cache) {
@@ -338,12 +340,17 @@ __global__ void choose(const float *s, const long long *map, int *id, int r,
     return;
   __shared__ float part[8];
   int j = threadIdx.x;
-  float best = -INFINITY;
-  int idx = 0;
+  float best = -INFINITY, runner = -INFINITY;
+  int idx = 0, second = 0;
   for (int i = j; i < 32000; i += 1024)
     if (s[i] > best) {
+      runner = best;
+      second = idx;
       best = s[i];
       idx = i;
+    } else if (fork && s[i] > runner) {
+      runner = s[i];
+      second = i;
     }
   // Evaluate this position's confidence alongside the argmax.
   if (j < 256) {
@@ -362,10 +369,29 @@ __global__ void choose(const float *s, const long long *map, int *id, int r,
     v[j / 32] = m;
     ix[j / 32] = first;
   }
+  // Only the lane holding the warp winner needs its second choice.
+  __shared__ float v2[32];
+  __shared__ int ix2[32];
+  if constexpr (fork) {
+    float x2 = idx == first ? runner : best;
+    float m2 = maxwarp(x2);
+    int other = __reduce_min_sync(~0u, x2 == m2 ? (idx == first ? second : idx) : 32000);
+    if (!(j % 32)) {
+      v2[j / 32] = m2;
+      ix2[j / 32] = other;
+    }
+  }
   __syncthreads();
   if (j < 32) {
     float top = maxwarp(v[j]);
     int i = __reduce_min_sync(~0u, v[j] == top ? ix[j] : 32000);
+    if constexpr (fork) {
+      float x2 = ix[j] == i ? v2[j] : v[j];
+      float next = maxwarp(x2);
+      int other = __reduce_min_sync(~0u, x2 == next ? (ix[j] == i ? ix2[j] : ix[j]) : 32000);
+      if (!j && top - next <= 2.f && other < 32000)
+        id[11] = other + map[other];
+    }
     float z = warp_sum(j < 8 ? part[j] : 0.f);
     if (!j) {
       // Publish only after all blocks in the preceding bias kernel finish.
@@ -501,7 +527,8 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
       bias<<<2000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
                                      id + 2 + j, d->scores, j ? id + 10 : nullptr,
                                      &d->cache);
-      choose<<<1, 1024, 0, stream>>>(d->scores, m->map, id, j, d->u, m->m1,
+      auto select = tree_verify && j == 0 ? choose<true> : choose<false>;
+      select<<<1, 1024, 0, stream>>>(d->scores, m->map, id, j, d->u, m->m1,
                                      m->cw, m->cb, &d->schedule, fast_verify, &d->cache);
     }
   }
@@ -537,10 +564,11 @@ extern "C" int spark_config(const char *mode) {
   if (fp4 < 0) return -1;
   if (!strcmp(mode, "auto"))
     mode = fp4 ? "fast" : "reference";
-  if (strcmp(mode, "fast") && strcmp(mode, "draft") &&
+  tree_verify = !strcmp(mode, "tree");
+  if (!tree_verify && strcmp(mode, "fast") && strcmp(mode, "draft") &&
       strcmp(mode, "reference"))
     return -2;
-  fast_verify = !strcmp(mode, "fast");
+  fast_verify = tree_verify || !strcmp(mode, "fast");
   fast_draft = strcmp(mode, "reference") != 0;
   nvfp4 = fast_draft && fp4;
   fprintf(stderr, "DSpark mode %s, %s draft\n", mode, nvfp4 ? "NVFP4" : "FP8");

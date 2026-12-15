@@ -91,7 +91,7 @@ __global__ void gate_up(const U *gate, const U *up, const B *x, B *y, int rows,
 }
 
 extern "C" bool fused_ff(const U *gate, const U *up, const B *x, B *out, int n) {
-  if (!fast_verify || n < 3)
+  if (!narrow_verify(n))
     return false;
   gate_up<<<7680 / 8, 256, 0, stream>>>(gate, up, x, out, 7680, n);
   return true;

@@ -43,6 +43,7 @@ extern "C" {
     ) -> i32;
 }
 pub(super) struct DSpark {
+    pub(super) tree: bool,
     _weights: Vec<Buf>,
     ptr: Vec<P>,
     work: Buf,
@@ -51,7 +52,7 @@ pub(super) struct DSpark {
     pub(super) scores: Buf,
 }
 pub(super) struct State {
-    verify: [OnceCell<Graph>; 7],
+    verify: [[OnceCell<Graph>; 7]; 2],
     draft: [OnceCell<Graph>; 8],
     pub(super) kv: Vec<Buf>,
     cap: usize,
@@ -64,7 +65,9 @@ impl DSpark {
         let fp4 = match unsafe { spark_config(mode.as_ptr()) } {
             0 => false,
             1 => true,
-            -2 => return Err("LFM3_DSPARK_MODE must be auto, fast, draft or reference".into()),
+            -2 => {
+                return Err("LFM3_DSPARK_MODE must be auto, fast, tree, draft or reference".into())
+            }
             _ => return Err("DSpark requires FP8 Tensor Cores (SM 89 or newer)".into()),
         };
         let f = Weights::open(path)?;
@@ -122,10 +125,11 @@ impl DSpark {
         let work = Buf::new(unsafe { spark_bytes() })?;
         work.zero()?;
         Ok(Self {
+            tree: mode.as_bytes() == b"tree",
             ptr: weights.iter().map(|x| x.0).collect(),
             _weights: weights,
             work,
-            ids: Buf::new(44)?,
+            ids: Buf::new(12 * 4)?,
             taps: Buf::new(4 * CHUNK * 4096)?,
             scores: Buf::new(8 * 128000 * 4)?,
         })
@@ -208,6 +212,39 @@ impl State {
     }
 }
 impl Engine {
+    // The extra leaf occupies the last physical row but follows the anchor.
+    // Commit it at position one before rewinding the rest of the proposal.
+    unsafe fn accept_sibling(&self, d: &DSpark, pos: usize, row: usize) -> Result<()> {
+        for (layer, state) in self.layers.iter().zip(&self.cache.states) {
+            match &layer.op {
+                Op::Conv { .. } => check(copy_state(
+                    state.0.byte_add(((pos + 8) & 15) * 4096),
+                    state.0.byte_add(((pos + 7 + row) & 15) * 4096),
+                    4096,
+                ))?,
+                Op::Att { local, .. } => {
+                    let cap = if *local { RING } else { self.cache.capacity };
+                    for plane in [0, cap] {
+                        check(copy_state(
+                            state.0.byte_add((plane + (pos + 1) % cap) * 1024),
+                            state.0.byte_add((plane + (pos + row) % cap) * 1024),
+                            1024,
+                        ))?;
+                    }
+                }
+            }
+        }
+        for plane in 0..4 {
+            let p = d.taps.0.byte_add(plane * CHUNK * 4096);
+            check(copy_state(p.byte_add(4096), p.byte_add(row * 4096), 4096))?;
+        }
+        check(copy_state(
+            self.ids.0.byte_add(4),
+            self.ids.0.byte_add(row * 4),
+            4,
+        ))
+    }
+
     pub(super) fn speculate(
         &mut self,
         start: usize,
@@ -243,8 +280,8 @@ impl Engine {
                     }
                     break;
                 }
-                // Context start, anchor position, anchor ID, seven proposals, chosen width.
-                let mut ids = [0u32; 11];
+                // Context start, anchor position, anchor ID, seven proposals, width, sibling.
+                let mut ids = [0u32; 12];
                 let s = self.cache.draft.as_ref().unwrap();
                 // Delay the final draft chunk until the first target token is visible.
                 if pos == start {
@@ -256,19 +293,38 @@ impl Engine {
                 } else {
                     replay_cached(&s.draft[last - 1], || d.run(self, s, 0, last, Pass::Draft))?
                 }
-                check(download(ids.as_mut_ptr().cast(), d.ids.0, 44))?;
-                let n = (ids[10] as usize).min(max);
-                check(copy_state(self.ids.0, d.ids.0.byte_add(8), 4 * n))?;
-                replay_cached(&s.verify[n - 2], || {
+                check(download(
+                    ids.as_mut_ptr().cast(),
+                    d.ids.0,
+                    size_of_val(&ids),
+                ))?;
+                let chain = (ids[10] as usize).min(max);
+                let branch = ids[11] != u32::MAX && chain >= 3 && chain < max;
+                let n = chain + usize::from(branch);
+                let proposals = d.ids.0.byte_add(8);
+                if branch {
+                    check(copy_state(
+                        proposals.byte_add(4 * chain),
+                        d.ids.0.byte_add(44),
+                        4,
+                    ))?;
+                }
+                check(copy_state(self.ids.0, proposals, 4 * n))?;
+                replay_cached(&s.verify[branch as usize][n - 2], || {
                     embed(self.vocab.0, self.ids.0, self.decode.x.0, n as i32);
-                    self.layers_forward(&self.decode, n as i32, Output::Verify)
+                    self.layers_forward(&self.decode, n as i32, Output::Verify { branch })
                 })?;
-                self.sample(d.scores.0, d.ids.0.byte_add(8), n);
+                self.sample(d.scores.0, proposals, n, branch);
                 let mut out = [0u32; 8];
                 check(download(out.as_mut_ptr().cast(), self.ids.0, n * 4))?;
                 last = 1;
-                while last < n && ids[2 + last] == out[last - 1] {
+                while last < chain && ids[2 + last] == out[last - 1] {
                     last += 1
+                }
+                if branch && last == 1 && out[0] == ids[11] {
+                    self.accept_sibling(d, pos, chain)?;
+                    out[1] = out[chain];
+                    last = 2;
                 }
                 self.remember_ids(last);
                 for &id in &out[..last] {

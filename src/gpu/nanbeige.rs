@@ -354,6 +354,7 @@ impl Nanbeige {
                     &rand::random(),
                     null_mut(),
                     1,
+                    false,
                 );
                 if !seen.is_null() {
                     remember(self.ids.0, 1, seen);

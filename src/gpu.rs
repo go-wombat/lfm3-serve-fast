@@ -48,7 +48,7 @@ extern "C" {
     fn project_attention(q: P, k: P, v: P, g: P, x: P, a: P, b: P, value: P, gate: P);
     fn fused_ff(gate: P, up: P, x: P, out: P, n: i32) -> bool;
     fn silu(g: P, u: P, n: i32);
-    fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool, pos: P, skip: i32);
+    fn conv(x: P, w: P, state: P, y: P, n: i32, verify: bool, pos: P, skip: i32, branch: bool);
     fn attention(
         q: P,
         k: P,
@@ -64,6 +64,7 @@ extern "C" {
         local: i32,
         n: i32,
         verify: bool,
+        branch: bool,
     );
     fn pack_vocabulary(vocab: P, codes: P, scale: P) -> i32;
     fn remember(ids: P, n: i32, seen: P);
@@ -79,6 +80,7 @@ extern "C" {
         draws: *const [f32; 8],
         proposals: P,
         rows: i32,
+        branch: bool,
     );
     fn head(
         w: P,
@@ -288,7 +290,7 @@ struct Checkpoint {
     saved: Vec<Buf>,
 }
 enum Output {
-    Verify,
+    Verify { branch: bool },
     CacheOnly,
     Hidden,
     Token,
@@ -417,6 +419,9 @@ impl Engine {
             None
         };
         let voltron = if f.has("blk.2.ngram.table") {
+            if draft.as_ref().is_some_and(|d| d.tree) {
+                return Err("DSpark tree mode does not support Voltron n-gram tables".into());
+            }
             if output.is_none() || looping.is_some() {
                 return Err("Voltron requires its output weights and standard layer order".into());
             }
@@ -567,7 +572,8 @@ impl Engine {
         )
     }
     unsafe fn layers_forward(&self, work: &Workspace, n: i32, output_kind: Output) -> Result<()> {
-        let verify = matches!(output_kind, Output::Verify);
+        let verify = matches!(output_kind, Output::Verify { .. });
+        let branch = matches!(output_kind, Output::Verify { branch: true });
         let (x, y, z, a, b) = (work.x.0, work.y.0, work.z.0, work.a.0, work.b.0);
         for (index, (l, state)) in self.layers.iter().zip(&self.cache.states).enumerate() {
             // The final layer is a seven-tap convolution followed by token-local
@@ -601,7 +607,7 @@ impl Engine {
                 } => {
                     proj(input, y, a, 2048, 6144)?;
                     let pos = self.draft.as_ref().map_or(null_mut(), |_| self.pos.0);
-                    conv(a, filter.0, state.0, z, n, verify, pos, skip);
+                    conv(a, filter.0, state.0, z, n, verify, pos, skip, branch);
                     if last && matches!(output_kind, Output::CacheOnly) {
                         break;
                     }
@@ -644,6 +650,7 @@ impl Engine {
                         *local as i32,
                         n,
                         verify,
+                        branch,
                     );
                     proj(output, z, y, 2048, 2048)?;
                 }
@@ -728,7 +735,7 @@ impl Engine {
         Ok(())
     }
     // Sample after graph replay so each step gets fresh draws and request settings.
-    unsafe fn sample(&self, scores: P, proposals: P, rows: usize) {
+    unsafe fn sample(&self, scores: P, proposals: P, rows: usize, branch: bool) {
         if let Some(s) = self.cache.sampling {
             let seen = self.cache.seen.as_ref().map_or(null_mut(), |b| b.0);
             sample_text(
@@ -743,6 +750,7 @@ impl Engine {
                 &rand::random(),
                 proposals,
                 rows as i32,
+                branch,
             );
         }
     }
@@ -757,7 +765,7 @@ impl Engine {
         Ok(())
     }
     fn token(&self) -> Result<u32> {
-        unsafe { self.sample(self.scores.0, null_mut(), 1) };
+        unsafe { self.sample(self.scores.0, null_mut(), 1, false) };
         self.remember_ids(1);
         let mut id = 0;
         check(unsafe { read_id(self.ids.0, &mut id) })?;

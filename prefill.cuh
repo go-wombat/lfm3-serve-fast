@@ -45,7 +45,8 @@ __device__ __forceinline__ int kv_index(int row, int col) {
 
 // Prefill uses 64 positions for one head. Split verification shares each
 // KV tile across 16 position/head pairs. The draft sees its full block.
-template <int T, bool full = false, int nq = 16, int nk = 4, bool gated = true>
+template <int T, bool full = false, int nq = 16, int nk = 4, bool gated = true,
+          bool tree = false>
 __global__ void __launch_bounds__(128)
     text_flash(const B *x, const B *cache, const B *gates, const int *pos,
                bool sliding, B *out, int m, int cap, float *parts = nullptr) {
@@ -67,6 +68,17 @@ __global__ void __launch_bounds__(128)
     base = blockIdx.y * (16 / group);
     row[0] = base + g / group;
     row[1] = row[0] + 8 / group;
+  }
+  // A separate tile lets the sibling read its own KV at logical position one.
+  bool sibling = tree && blockIdx.y + 1 == gridDim.y;
+  if constexpr (tree) {
+    if (sibling) base = 0;
+    for (int i = 0; i < 2; ++i) {
+      if (sibling)
+        row[i] = g / 4 + 2 * i == 1 ? m - 1 : m;
+      else if (row[i] == m - 1)
+        row[i] = m;
+    }
   }
   const unsigned *words = reinterpret_cast<const unsigned *>(x);
   unsigned q[8][4]; // the warp's 16 queries as the A operand, one register set
@@ -92,8 +104,9 @@ __global__ void __launch_bounds__(128)
   auto load = [&](B *tile, int key0, int col) {
     for (int i = threadIdx.x; i < T * 16; i += blockDim.x) {
       int r = i / 16, c = i % 16 * 8, key = key0 + r;
+      int source = sibling && key == start + 1 ? start + m - 1 : min(key, to - 1);
       copy16(tile + kv_index(r, c),
-             cache + (split ? min(key, to - 1) : min(key, to - 1) % cap) * (nk * 128) +
+             cache + (split ? source : source % cap) * (nk * 128) +
                  col + kv * 128 + c,
              key < to);
     }
@@ -128,7 +141,7 @@ __global__ void __launch_bounds__(128)
     if (!dense) {
       for (int b = 0; b < T / 8; ++b)
         for (int e = 0; e < 4; ++e) {
-          int i = e / 2, r = row[i], local = 8 * b + 2 * t + (e & 1),
+          int i = e / 2, r = sibling ? 1 : row[i], local = 8 * b + 2 * t + (e & 1),
               key = key0 + local;
           if (key >= to || (!full && key > start + r) ||
               (sliding && key <= start + r - 256))
