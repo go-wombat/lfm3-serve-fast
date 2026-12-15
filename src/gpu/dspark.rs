@@ -119,10 +119,12 @@ impl DSpark {
             }
         }
         eprintln!("DSpark enabled: {}", path.display());
+        let work = Buf::new(unsafe { spark_bytes() })?;
+        work.zero()?;
         Ok(Self {
             ptr: weights.iter().map(|x| x.0).collect(),
             _weights: weights,
-            work: Buf::new(unsafe { spark_bytes() })?,
+            work,
             ids: Buf::new(44)?,
             taps: Buf::new(4 * CHUNK * 4096)?,
             scores: Buf::new(8 * 128000 * 4)?,

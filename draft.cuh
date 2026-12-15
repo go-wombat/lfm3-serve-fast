@@ -41,8 +41,10 @@ __global__ void pack4(const B *x, unsigned *y, int rows, int k) {
     return;
   int row = i / (k / 16), j = i % (k / 16), u = j % 4;
   float vmax = 0, v[16];
+  uint4 block[2] = {((const uint4 *)x)[2 * i], ((const uint4 *)x)[2 * i + 1]};
+#pragma unroll
   for (int z = 0; z < 16; z++) {
-    v[z] = float(x[i * 16 + z]);
+    v[z] = float(((const B *)block)[z]);
     vmax = fmaxf(vmax, fabsf(v[z]));
   }
   // Power-of-two gains keep the block scales in E4M3 range.
@@ -121,6 +123,20 @@ template <bool compact = false, typename T>
 __global__ void mul4(const unsigned *w, const unsigned *x, T *y, int rows,
                      int k, int n) {
   mul4_tile<compact>(blockIdx.x, w, x, y, rows, k, n);
+}
+
+// Projections sharing the same input can use one pack and one grid.
+template <int Rows>
+__global__ void paired4(const unsigned *x, int n, const B *w0, const B *w1,
+                        B *y0, B *y1, const B *q = nullptr, B *out = nullptr) {
+  int tile = blockIdx.x;
+  if (q && tile >= Rows / 8) {
+    mul4_tile<false>(tile - Rows / 8, (const unsigned *)q, x, out, 2048, 2048, n);
+    return;
+  }
+  bool second = tile >= Rows / 16;
+  mul4_tile<false>(tile % (Rows / 16), (const unsigned *)(second ? w1 : w0),
+                   x, second ? y1 : y0, Rows, 2048, n);
 }
 
 extern "C" int spark_pack(const B *x, U *w, U *tmp, int rows, int k) {
@@ -257,11 +273,29 @@ __global__ void init_ids(int *id, int start, int pos, int anchor) {
 extern "C" void spark_start(int *id, int start, int pos, int anchor) {
   init_ids<<<1, 32, 0, stream>>>(id, start, pos, anchor);
 }
+// The Markov projection depends only on the preceding token. Store the
+// rounded correction before adding the context-dependent draft logits.
+struct MarkovCache {
+  int tag[256];
+  B rows[256][32000];
+
+  __device__ int slot(int token) const {
+    return (unsigned(token) * 2654435769u) >> 24;
+  }
+};
+
 __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
-                     float *s, const int *stop) {
+                     float *s, const int *stop, MarkovCache *cache) {
   if (stop && *stop)
     return;
   int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4, j = threadIdx.x % 32;
+  int slot = cache->slot(*id);
+  if (cache->tag[slot] == *id + 1) {
+    int i = blockIdx.x * 128 + threadIdx.x;
+    if (i < 32000)
+      s[i] = float(cache->rows[slot][i] + logits[i]);
+    return;
+  }
   a += (*id) * 256;
   const float *scales = (const float *)((const U *)b + 32000 * 256);
   float x[8];
@@ -280,8 +314,11 @@ __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
       v += x[2 * k + 1] * float(w.y);
     }
     v = warp_sum(v);
-    if (!j)
-      s[r + h] = float(B(v * scales[r + h]) + logits[r + h]);
+    if (!j) {
+      B value = B(v * scales[r + h]);
+      cache->rows[slot][r + h] = value;
+      s[r + h] = float(value + logits[r + h]);
+    }
   }
 }
 struct Schedule {
@@ -296,7 +333,7 @@ __device__ float cost(int r, bool fast) {
 
 __global__ void choose(const float *s, const long long *map, int *id, int r,
                        const B *x, const B *mark, const B *w, const B *b,
-                       Schedule *state, bool fast) {
+                       Schedule *state, bool fast, MarkovCache *cache) {
   if (r && id[10])
     return;
   __shared__ float part[8];
@@ -331,6 +368,9 @@ __global__ void choose(const float *s, const long long *map, int *id, int r,
     int i = __reduce_min_sync(~0u, v[j] == top ? ix[j] : 32000);
     float z = warp_sum(j < 8 ? part[j] : 0.f);
     if (!j) {
+      // Publish only after all blocks in the preceding bias kernel finish.
+      int token = id[2 + r];
+      cache->tag[cache->slot(token)] = token + 1;
       id[3 + r] = i + map[i];
       Schedule a = r ? *state : Schedule{1, 1, 0, 2};
       a.probability /= 1 + expf(-z - float(*b));
@@ -370,6 +410,7 @@ struct Work {
   float parts[112 * 128 * 130], scores[32000], sc[128];
   unsigned tmp[128 * 8192 / 4];
   Schedule schedule;
+  MarkovCache cache;
 };
 extern "C" size_t spark_bytes() { return sizeof(Work); }
 enum class Pass : int { Draft, Prefill, GlobalOnly };
@@ -406,19 +447,26 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     int cap = i == 3 ? global_cap : ring;
     auto l = m->layers[i];
     B *cache = states[i];
-    auto kv = [&](B *x, int rows, int *pos) {
-      mm(l.k, x, d->k, rows, 2048, 512);
-      mm(l.v, x, d->v, rows, 2048, 512);
+    auto kv = [&](B *x, int rows, int *pos, bool query) {
+      if (nvfp4 && mode == Pass::Draft) {
+        pack4<false><<<rows, 128, 0, stream>>>(x, d->tmp, rows, 2048);
+        paired4<512><<<query ? 192 : 64, 256, 0, stream>>>(
+            d->tmp, rows, l.k, l.v, d->k, d->v, query ? l.q : nullptr, d->q);
+      } else {
+        if (query)
+          mm(l.q, x, d->q, rows, 2048, 2048);
+        mm(l.k, x, d->k, rows, 2048, 512);
+        mm(l.v, x, d->v, rows, 2048, 512);
+      }
       rot<<<dim3(4, rows), 64, 0, stream>>>(d->k, l.kn, cache, pos, 4, cap);
       store<<<rows * 2, 256, 0, stream>>>(d->v, cache + cap * 512, pos, cap);
     };
-    kv(d->ctx, n, id);
+    kv(d->ctx, n, id, false);
     if (mode != Pass::Draft)
       continue;
     norm<<<7, 256, 0, stream>>>(d->x, l.in, d->u, 2048);
-    mm(l.q, d->u, d->q, 7, 2048, 2048);
+    kv(d->u, 7, id + 1, true);
     rot<<<dim3(16, 7), 64, 0, stream>>>(d->q, l.qn, nullptr, id + 1, 16, cap);
-    kv(d->u, 7, id + 1);
     bool tiled = fast_draft && i == 3 && cap >= 8192;
     int splits = tiled ? 128 : i == 3 ? 32 : 8;
     if (tiled)
@@ -435,8 +483,13 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     mm(l.o, d->u, d->a, 7, 2048, 2048);
     add<<<56, 256, 0, stream>>>(d->x, d->a);
     norm<<<7, 256, 0, stream>>>(d->x, l.post, d->u, 2048);
-    mm(l.gate, d->u, d->a, 7, 2048, 6144);
-    mm(l.up, d->u, d->b, 7, 2048, 6144);
+    if (nvfp4) {
+      pack4<false><<<7, 128, 0, stream>>>(d->u, d->tmp, 7, 2048);
+      paired4<6144><<<768, 128, 0, stream>>>(d->tmp, 7, l.gate, l.up, d->a, d->b);
+    } else {
+      mm(l.gate, d->u, d->a, 7, 2048, 6144);
+      mm(l.up, d->u, d->b, 7, 2048, 6144);
+    }
     silu(d->a, d->b, 7 * 6144);
     mm(l.down, d->a, d->u, 7, 6144, 2048);
     add<<<56, 256, 0, stream>>>(d->x, d->u);
@@ -446,9 +499,10 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     mm(m->head, d->u, d->logits, 7, 2048, 32000);
     for (int j = 0; j < 7; j++) {
       bias<<<2000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
-                                     id + 2 + j, d->scores, j ? id + 10 : nullptr);
+                                     id + 2 + j, d->scores, j ? id + 10 : nullptr,
+                                     &d->cache);
       choose<<<1, 1024, 0, stream>>>(d->scores, m->map, id, j, d->u, m->m1,
-                                     m->cw, m->cb, &d->schedule, fast_verify);
+                                     m->cw, m->cb, &d->schedule, fast_verify, &d->cache);
     }
   }
   return cudaPeekAtLastError();

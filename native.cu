@@ -771,9 +771,10 @@ extern "C" void silu(B *g, const B *u, int elements) {
 }
 // Only the first tile reads the previous chunk. It also owns the state
 // update, so later tiles can run independently using six rows of overlap.
+template <bool verify>
 __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
-                            int verify, const int *pos, int skip) {
-  int j = blockIdx.x * 128 + threadIdx.x, start = blockIdx.y * 16;
+                            const int *pos, int skip) {
+  int j = blockIdx.x * 128 + threadIdx.x, start = verify ? 0 : blockIdx.y * 16;
   // DSpark keeps seven history rows plus up to eight proposals. Rewinding
   // the position selects the accepted prefix without copying any state.
   int first = pos ? *pos + skip : 0;
@@ -811,8 +812,11 @@ __global__ void conv_kernel(const B *x, const float *w, B *state, B *y, int n,
 }
 extern "C" void conv(const B *x, const float *w, B *state, B *y, int n,
                      bool verifying, const int *pos, int skip) {
-  conv_kernel<<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(
-      x, w, state, y, n, verifying, pos, skip);
+  if (verifying)
+    conv_kernel<true><<<16, 128, 0, stream>>>(x, w, state, y, n, pos, skip);
+  else
+    conv_kernel<false><<<dim3(16, (n + 15) / 16), 128, 0, stream>>>(
+        x, w, state, y, n, pos, skip);
 }
 
 __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
@@ -840,7 +844,7 @@ __global__ void rotary(B *q, const B *k, const B *v, const float *qw,
 }
 // Schedule neighboring tokens on the same KV partition for L2 reuse.
 // A long-context warp loads each KV row once for four query heads.
-// Short windows use one head per warp to keep more warps active.
+// Group query heads sharing a KV head in the same warp.
 template <int heads, bool full_block = false, int nq = 16, int nk = 4>
 __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
                        int cap, bool local, int splits) {
@@ -941,7 +945,10 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   if (tiled)
     text_flash<32><<<dim3(4, (n + 3) / 4, splits), 32, 0, stream>>>(
         q, kv, nullptr, pos, false, nullptr, n, cap, parts);
-  else if (!local && cap >= 4096)
+  else if (local)
+    attend<2><<<dim3(2, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
+                                                      true, splits);
+  else if (cap >= 4096)
     attend<4><<<dim3(1, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                       false, splits);
   else
