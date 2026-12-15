@@ -1,10 +1,11 @@
-![lfm3-serve-fast · Rust + CUDA · Up to 542 tokens/s · Speech at 14.5× real time](docs/banner.png)
+![lfm3-serve-fast · Rust + CUDA · Up to 1,427 tokens/s · Speech at 42.4× real time](docs/banner.png)
 
 A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B),
-[LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) and
-[Voltron 1.2 Mini](https://huggingface.co/Akahsizrr/voltron-1.2-mini) on NVIDIA GPUs.
+[LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B),
+Voltron [1.2](https://huggingface.co/Akahsizrr/voltron-1.2-mini)/[1.3](https://huggingface.co/Akahsizrr/voltron-1.3-mini) Mini,
+and [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) on NVIDIA GPUs.
 
-128K context, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
+128K context on LFM3, 512K on Nanbeige, tool calls, live transcription and spoken replies. One Docker image. No Python or PyTorch at inference time.
 
 **Up to 29× faster than Transformers. [Voltron at 1,187 tokens/s in 2.6 GiB of VRAM.](#gpu-memory)**
 
@@ -14,12 +15,14 @@ Transformers BF16 → lfm3-serve-fast with [DSpark](#dspark).
 
 | | RTX PRO 2000 |
 | --- | :---: |
-| LFM3-1.7B | **7.5×**<br><sub>61.7 → 465 tok/s</sub> |
+| LFM3-1.7B | **8.0×**<br><sub>61.7 → 491 tok/s</sub> |
 | Voltron 1.2 Mini | **7.2×**<br><sub>56.9 → 407 tok/s</sub> |
 
-**LFM3 peaked at 812 tokens/s. Voltron peaked at 704 tokens/s.** The table compares a single Transformers prompt with our 24-prompt average.
+**LFM3 peaked at 828 tokens/s. Voltron peaked at 704 tokens/s.** The table compares a single Transformers prompt with our 24-prompt average.
 
 With 62K tokens already in context, LFM3 generates another **512 tokens in 1.63 seconds**.
+
+Nanbeige4.3-3B averaged **247 tok/s** and peaked at **317 tok/s** on the RTX PRO 2000 with DFlash2 and NVFP4 verification.
 
 LFM3-Audio-2B, time to first output over HTTP:
 
@@ -188,6 +191,8 @@ Point an OpenAI client at `http://127.0.0.1:8080/v1`. Each server loads one mode
 | `lfm3-1.7b` | 128K | Text | Text, tool calls |
 | `lfm3-audio-2b` | 32K | Text, speech | Text, speech, tool calls |
 | `Akahsizrr/voltron-1.2-mini` | 128K | Text | Text, tool calls |
+| `Akahsizrr/voltron-1.3-mini` | 128K | Text | Text, tool calls |
+| `Nanbeige/Nanbeige4.3-3B` | 512K | Text | Text, tool calls |
 
 | Endpoint | Description |
 | --- | --- |
@@ -204,7 +209,7 @@ Chat and model discovery also accept the `/openai/v1` prefix.
 - **Streaming.** Set `stream: true` for server-sent events.
 - **Thinking.** Read `reasoning_content` separately from `content`. Thinking defaults to on for text models and off for Audio. Toggle it with `chat_template_kwargs.enable_thinking`.
 - **Tools.** Pass OpenAI function definitions in `tools`. Use `tool_choice` to select a function.
-- **Generation.** Text models use greedy decoding. Omit `temperature` or set it to `0`. Limit output with `max_tokens` or `max_completion_tokens`.
+- **Generation.** Omit `temperature` for model defaults or set it to `0` for greedy decoding. Limit output with `max_tokens` or `max_completion_tokens`.
 
 ### Speech
 
@@ -226,6 +231,7 @@ Pass one startup flag after the Docker image name. Omit it for standard decoding
 | Flag | What it does |
 | --- | --- |
 | `--dspark DIR` | Enable [DSpark](#dspark) for LFM3-1.7B or Voltron. |
+| `--dflash2 DIR` | Use the [DFlash2 draft](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2) with [Nanbeige4.3-3B Q6_K](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF). Set `NANBEIGE_VERIFY=nvfp4` for NVFP4 verification on RTX Blackwell. |
 | `--layer-loop START END PASSES [SCALE]` | Repeat a range of layers. Bare `--layer-loop` runs layers 8–11 twice. |
 | `--adapter FILE` | Load a single-pass adapter. |
 | `--loop-adapter FILE` | Load an adapter for two passes through layers 8–11. |
