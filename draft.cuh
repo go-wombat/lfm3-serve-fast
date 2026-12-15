@@ -6,6 +6,7 @@ __device__ float maxwarp(float v) {
     v = fmaxf(v, __shfl_xor_sync(~0u, v, d));
   return v;
 }
+template <bool Markov = false>
 __global__ void quant(const B *x, F8 *y, float *s, int k) {
   int r = blockIdx.x, j = threadIdx.x;
   float m = 0;
@@ -20,8 +21,11 @@ __global__ void quant(const B *x, F8 *y, float *s, int k) {
   float d = fmaxf(m / 448.f, 1.e-20f);
   if (!j)
     s[r] = d;
-  for (int i = j; i < k; i += 256)
-    y[r * k + i] = F8(float(x[r * k + i]) / d);
+  for (int i = j; i < k; i += 256) {
+    // Store each lane's eight Markov weights together in dot-product order.
+    int col = Markov ? (i % 32) * 8 + i / 32 : i;
+    y[r * k + col] = F8(float(x[r * k + i]) / d);
+  }
 }
 __global__ void arrange8(const unsigned *x, unsigned *y, int k) {
   int i = blockIdx.x * 256 + threadIdx.x, r = i / (k / 4), j = i % (k / 4);
@@ -245,16 +249,28 @@ __global__ void init_ids(int *id) {
 }
 __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
                      float *s) {
-  int r = blockIdx.x * 4 + threadIdx.x / 32, j = threadIdx.x % 32;
-  float v = 0;
+  int r = (blockIdx.x * 4 + threadIdx.x / 32) * 4, j = threadIdx.x % 32;
   a += (*id) * 256;
-  auto q = (const F8 *)b + r * 256;
-  float scale = ((const float *)((const U *)b + 32000 * 256))[r];
-  for (int k = j; k < 256; k += 32)
-    v += float(a[k]) * float(q[k]);
-  v = warp_sum(v);
-  if (!j)
-    s[r] = float(B(v * scale) + logits[r]);
+  const float *scales = (const float *)((const U *)b + 32000 * 256);
+  float x[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k)
+    x[k] = float(a[j + k * 32]);
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    uint2 q = ((const uint2 *)b)[(r + h) * 32 + j];
+    float v = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      unsigned pair = (k < 2 ? q.x : q.y) >> (16 * (k % 2));
+      half2 w = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+      v += x[2 * k] * float(w.x);
+      v += x[2 * k + 1] * float(w.y);
+    }
+    v = warp_sum(v);
+    if (!j)
+      s[r + h] = float(B(v * scales[r + h]) + logits[r + h]);
+  }
 }
 __global__ void choose(const float *s, const long long *map, int *id) {
   int j = threadIdx.x;
@@ -391,7 +407,7 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     norm<<<7, 256, 0, stream>>>(d->x, m->norm, d->u, 2048);
     mm(m->head, d->u, d->logits, 7, 2048, 32000);
     for (int j = 0; j < 7; j++) {
-      bias<<<8000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
+      bias<<<2000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
                                      id + 2 + j, d->scores);
       choose<<<1, 256, 0, stream>>>(d->scores, m->map, id + 3 + j);
     }
@@ -404,7 +420,7 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
 
 extern "C" int pack_bias(const B *x, U *y) {
   using namespace spark;
-  quant<<<32000, 256, 0, stream>>>(x, (F8 *)y, (float *)(y + 32000 * 256), 256);
+  quant<true><<<32000, 256, 0, stream>>>(x, (F8 *)y, (float *)(y + 32000 * 256), 256);
   return cudaStreamSynchronize(stream);
 }
 
