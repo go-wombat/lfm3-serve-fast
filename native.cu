@@ -883,14 +883,24 @@ __global__ void attend(const B *q, const B *kv, float *parts, const int *pos,
       r[l + 32 * j] = a[t][j];
   }
 }
+// The graph keeps a fixed split stride. Skip partitions beyond the live KV rows.
+__device__ int live_splits(int end, int splits) {
+  int tiles = (end + 31) / 32;
+  int per_split = (tiles + splits - 1) / splits;
+  return (tiles + per_split - 1) / per_split;
+}
+
 template <int nq = 16, bool gated = true>
-__global__ void merge(const float *parts, const B *gate, B *y, int splits) {
+__global__ void merge(const float *parts, const B *gate, B *y, int splits,
+                      const int *flash_pos = nullptr) {
   // Compute each partition weight once and reuse it for all 128 channels.
   __shared__ float weights[256], peak[256];
   int h = blockIdx.x, j = threadIdx.x;
   parts += blockIdx.y * nq * splits * 130;
   y += blockIdx.y * nq * 128;
   const float *base = parts + h * splits * 130;
+  if (flash_pos)
+    splits = live_splits(*flash_pos + gridDim.y, splits);
   float m = j < splits ? base[j * 130 + 128] : -INFINITY;
   peak[j] = m;
   for (int d = 128; d; d /= 2) {
@@ -924,7 +934,8 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
     return;
   }
   int splits = local ? 16 : min(256, max(32, cap / 64));
-  if (fast_verify && verifying && !local && cap >= 8192 && n >= 2)
+  bool tiled = fast_verify && verifying && !local && cap >= 8192 && n >= 2;
+  if (tiled)
     text_flash<32><<<dim3(4, (n + 3) / 4, splits), 32, 0, stream>>>(
         q, kv, nullptr, pos, false, nullptr, n, cap, parts);
   else if (!local && cap >= 4096)
@@ -933,7 +944,8 @@ extern "C" void attention(B *q, const B *k, const B *v, const B *g,
   else
     attend<1><<<dim3(4, n, splits), 128, 0, stream>>>(q, kv, parts, pos, cap,
                                                    local, splits);
-  merge<><<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits);
+  merge<><<<dim3(16, n), 256, 0, stream>>>(parts, g, y, splits,
+                                                     tiled ? pos : nullptr);
 }
 
 // Only the bridge uses a difference as input.

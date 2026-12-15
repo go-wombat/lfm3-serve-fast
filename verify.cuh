@@ -7,7 +7,7 @@ __global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
   int row = blockIdx.x * 16 + g;
   const half *scale = (const half *)(w + rows * K / 2);
   float c[4] = {};
-#pragma unroll 2
+#pragma unroll (K == 7680 ? 4 : 2)
   for (int j = warp; j < K / 32; j += W) {
     unsigned a[2][4];
 #pragma unroll
@@ -15,13 +15,28 @@ __global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
       int i = (row + h * 8) * K / 32 + j;
       unsigned z = ((const unsigned *)w)[4 * i + t];
       float d = scale[i];
+      if constexpr (K == 7680) {
+        // Form 128 + nibble as FP32. The FP16 scale times 136 is exact in FP32.
+        float bias = -136.f * d;
 #pragma unroll
-      for (int b = 0; b < 2; b++)
-        for (int u = 0; u < 2; u++) {
-          unsigned v = z >> (4 * b + 16 * u);
-          a[b][2 * u + h] =
-              bf16x2(d * (int(v & 15) - 8), d * (int((v >> 8) & 15) - 8));
+        for (int b = 0; b < 2; b++) {
+          unsigned z0 = (z >> (4 * b)) & 0x0f0f0f0fu;
+          float a0 = __uint_as_float(__byte_perm(z0, 0x43000000u, 0x7054));
+          float a1 = __uint_as_float(__byte_perm(z0, 0x43000000u, 0x7154));
+          float a2 = __uint_as_float(__byte_perm(z0, 0x43000000u, 0x7254));
+          float a3 = __uint_as_float(__byte_perm(z0, 0x43000000u, 0x7354));
+          a[b][h] = bf16x2(__fmaf_rn(d, a0, bias), __fmaf_rn(d, a1, bias));
+          a[b][h + 2] = bf16x2(__fmaf_rn(d, a2, bias), __fmaf_rn(d, a3, bias));
         }
+      } else {
+#pragma unroll
+        for (int b = 0; b < 2; b++)
+          for (int u = 0; u < 2; u++) {
+            unsigned v = z >> (4 * b + 16 * u);
+            a[b][2 * u + h] =
+                bf16x2(d * (int(v & 15) - 8), d * (int((v >> 8) & 15) - 8));
+          }
+      }
     }
     const unsigned *f = (const unsigned *)(x + (g % n) * K + j * 32 + t * 4);
     mma16816(c, a[0], f[0], f[1]);

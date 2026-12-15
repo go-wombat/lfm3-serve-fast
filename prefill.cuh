@@ -54,6 +54,10 @@ __global__ void __launch_bounds__(128)
   int h = blockIdx.y, kv = h / (nq / nk), warp = threadIdx.x / 32,
       lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   int start = *pos;
+  if constexpr (split && nq == 16) {
+    if (blockIdx.z * T >= start + m)
+      return;
+  }
   int base = blockIdx.x * 64,
       row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
   if constexpr (split) {

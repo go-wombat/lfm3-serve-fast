@@ -230,9 +230,11 @@ __global__ void store(const B *v, B *dst, const int *p, int cap) {
   int j = blockIdx.x * 256 + threadIdx.x;
   dst[((*p + j / 512) % cap) * 512 + j % 512] = v[j];
 }
-__global__ void combine(const float *p, B *y, int n) {
+__global__ void combine(const float *p, B *y, int n, const int *flash_pos) {
   int r = blockIdx.x, j = threadIdx.x;
   p += r * n * 130;
+  if (flash_pos)
+    n = live_splits(*flash_pos + 7, n);
   float m = -INFINITY, z = 0, v = 0;
   for (int i = 0; i < n; i++)
     m = fmaxf(m, p[i * 130 + 128]);
@@ -243,9 +245,17 @@ __global__ void combine(const float *p, B *y, int n) {
   }
   y[r * 128 + j] = B(v / z);
 }
-__global__ void init_ids(int *id) {
+__global__ void init_ids(int *id, int start, int pos, int anchor) {
+  if (!threadIdx.x) {
+    id[0] = start;
+    id[1] = pos;
+    id[2] = anchor;
+  }
   if (threadIdx.x < 6)
     id[3 + threadIdx.x] = 125033;
+}
+extern "C" void spark_start(int *id, int start, int pos, int anchor) {
+  init_ids<<<1, 32, 0, stream>>>(id, start, pos, anchor);
 }
 __global__ void bias(const B *a, const B *b, const B *logits, const int *id,
                      float *s) {
@@ -276,24 +286,26 @@ __global__ void choose(const float *s, const long long *map, int *id) {
   int j = threadIdx.x;
   float best = -INFINITY;
   int idx = 0;
-  for (int i = j; i < 32000; i += 256)
+  for (int i = j; i < 32000; i += 1024)
     if (s[i] > best) {
       best = s[i];
       idx = i;
     }
-  __shared__ float v[256];
-  __shared__ int ix[256];
-  v[j] = best;
-  ix[j] = idx;
-  for (int d = 128; d; d /= 2) {
-    __syncthreads();
-    if (j < d && (v[j + d] > v[j] || (v[j + d] == v[j] && ix[j + d] < ix[j]))) {
-      v[j] = v[j + d];
-      ix[j] = ix[j + d];
-    }
+  __shared__ float v[32];
+  __shared__ int ix[32];
+  float m = maxwarp(best);
+  int first = __reduce_min_sync(~0u, best == m ? idx : 32000);
+  if (!(j % 32)) {
+    v[j / 32] = m;
+    ix[j / 32] = first;
   }
-  if (!j)
-    *id = ix[0] + map[ix[0]];
+  __syncthreads();
+  if (j < 32) {
+    float top = maxwarp(v[j]);
+    int i = __reduce_min_sync(~0u, v[j] == top ? ix[j] : 32000);
+    if (!j)
+      *id = i + map[i];
+  }
 }
 __global__ void confidence(const B *x, const B *mark, const B *w, const B *b,
                            int *id, bool fast) {
@@ -362,7 +374,6 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
   mm(m->fc, d->joined, d->ctx, n, 8192, 2048);
   norm<<<n, 256, 0, stream>>>(d->ctx, m->hidden, d->ctx, 2048);
   if (mode == Pass::Draft) {
-    init_ids<<<1, 32, 0, stream>>>(id);
     embed(vocab, id + 2, d->x, 7);
   }
   for (int i = mode == Pass::GlobalOnly ? 3 : 0; i < 4; i++) {
@@ -393,7 +404,8 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     else
       attend<1><<<dim3(4, 7, splits), 128, 0, stream>>>(
           d->q, cache, d->parts, id + 1, cap, true, splits);
-    combine<<<112, 128, 0, stream>>>(d->parts, d->u, splits);
+    combine<<<112, 128, 0, stream>>>(d->parts, d->u, splits,
+                                       tiled ? id + 1 : nullptr);
     mm(l.o, d->u, d->a, 7, 2048, 2048);
     add<<<56, 256, 0, stream>>>(d->x, d->a);
     norm<<<7, 256, 0, stream>>>(d->x, l.post, d->u, 2048);
@@ -409,7 +421,7 @@ extern "C" int spark_run(const Model *m, Work *d, const U *vocab, const B *taps,
     for (int j = 0; j < 7; j++) {
       bias<<<2000, 128, 0, stream>>>(m->m1, m->m2, d->logits + j * 32000,
                                      id + 2 + j, d->scores);
-      choose<<<1, 256, 0, stream>>>(d->scores, m->map, id + 3 + j);
+      choose<<<1, 1024, 0, stream>>>(d->scores, m->map, id + 3 + j);
     }
     confidence<<<1, 256, 0, stream>>>(d->u, m->m1, m->cw, m->cb, id,
                                       fast_verify);

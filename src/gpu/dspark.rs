@@ -27,6 +27,7 @@ extern "C" {
     fn pack_bias(x: P, y: P) -> i32;
     fn spark_bytes() -> usize;
     fn spark_pack(x: P, w: P, tmp: P, rows: i32, k: i32) -> i32;
+    fn spark_start(ids: P, start: u32, pos: u32, anchor: u32);
     fn spark_run(
         model: *const P,
         d: P,
@@ -242,15 +243,12 @@ impl Engine {
                 }
                 // Context start, anchor position, anchor ID, seven proposals, chosen width.
                 let mut ids = [0u32; 11];
-                ids[0] = (pos - last) as u32;
-                ids[1] = pos as u32;
-                ids[2] = anchor;
                 let s = self.cache.draft.as_ref().unwrap();
                 // Delay the final draft chunk until the first target token is visible.
                 if pos == start {
                     d.prefill(self, s, start - last_chunk, last_chunk - tail, 0)?;
                 }
-                check(upload(d.ids.0, ids.as_ptr().cast(), 12))?;
+                spark_start(d.ids.0, (pos - last) as u32, pos as u32, anchor);
                 if pos == start {
                     d.run(self, s, last_chunk - tail, tail, Pass::Draft)?
                 } else {
@@ -286,8 +284,7 @@ impl Engine {
                             check(copy_state(b.0, b.0.byte_add((7 + last) * 4096), 7 * 4096))?
                         }
                     }
-                    let p = pos as i32;
-                    check(upload(self.pos.0, (&p as *const i32).cast(), 4))?;
+                    advance(self.pos.0, last as i32 - n as i32);
                 }
             }
         }
