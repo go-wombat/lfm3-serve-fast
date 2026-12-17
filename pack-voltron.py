@@ -1,4 +1,4 @@
-"""Pack Voltron 1.2 or 1.3 Mini for the Rust engine, once per checkpoint.
+"""Pack Voltron 1.2, 1.3 or 1.4 Mini for the Rust engine, once per checkpoint.
 
 Run in a conversion container with PyTorch, NumPy, safetensors and llama.cpp's
 libggml-base.so on LD_LIBRARY_PATH. The inference image needs none of these.
@@ -8,18 +8,56 @@ libggml-base.so on LD_LIBRARY_PATH. The inference image needs none of these.
 
 Pass /weights/voltron.gguf as the model and /weights as the tokenizer directory.
 For 1.2, omit --version and include ngram_mmap/ with its six BF16 tables.
+For 1.4, use --version 1.4. To pack the optional memory separately, run
+    python pack-voltron.py /weights --m85
+Then set LFM3_M85=/weights/transmute_m85 when starting the engine.
 """
 
 import argparse
 import ctypes as c, struct, torch
+import numpy as np
 from pathlib import Path
 from safetensors import safe_open
+from safetensors.torch import save_file
+
+
+def pack_memory(path):
+    # Keep the large mmap tables in place. Convert only the learned tensors.
+    def load(name):
+        return torch.load(path / name, map_location="cpu", weights_only=True)
+
+    router = load("zone_router_think16.pt")
+    w = load("m8/m8_adapter.pt")
+    w["router.weight"] = router["weight"].float()
+    w["router.bias"] = router["bias"].float()
+    w["classes"] = torch.from_numpy(np.load(path / "telem_base/student_vocab_class.npy")).to(torch.int8)
+    with np.load(path / "m8/m8_morphisms.npz") as charts:
+        for k in ("centroids", "u_q", "u_scale", "v_q", "v_scale", "bias"):
+            w[k] = torch.from_numpy(charts[k])
+        counts = torch.from_numpy(charts["chart_counts"]).float().log1p()
+        w["chart_conf"] = counts / (counts + 3)
+    sp = torch.nn.functional.softplus
+    w["view"] = sp(w.pop("view_logit_weights")) * sp(w.pop("logit_temp_scale"))
+    for k in ("loop_step_scales", "morphism_scale", "boundary_boost"):
+        w[k] = sp(w[k])
+    rho = w.pop("sheaf.rho_raw")
+    w["rho"] = torch.eye(32) + 0.25 * torch.tanh(0.5 * (rho - rho.mT))
+    w["eta"] = 0.25 * w.pop("sheaf.glue_eta_raw").sigmoid()
+    for k in ("morph_to_lat.weight", "student_to_lat.weight", "refiner.w_gate_up.weight",
+              "refiner.w_down.weight", "lat_to_hid.0.weight", "lat_to_hid.2.weight"):
+        w[k] = w[k].bfloat16()
+    save_file({k: v.contiguous() for k, v in w.items()}, path / "model.safetensors")
+
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("root", type=Path)
-parser.add_argument("--version", choices=("1.2", "1.3"), default="1.2")
+parser.add_argument("--version", choices=("1.2", "1.3", "1.4"), default="1.2")
+parser.add_argument("--m85", action="store_true", help="pack only the Voltron 1.4 memory")
 args = parser.parse_args()
 root = args.root
+if args.m85:
+    pack_memory(root / "transmute_m85")
+    raise SystemExit
 d = root / "ngram_mmap"
 banks = ()
 if args.version == "1.2":

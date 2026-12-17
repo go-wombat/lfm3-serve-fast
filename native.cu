@@ -1460,3 +1460,4 @@ extern "C" void enc_attention(B *q,B *k,B *v,const B *qw,const B *kw,B *out,int 
 #include "voltron.cuh"
 #include "nanbeige.cuh"
 #include "dflash.cuh"
+#include "m85.cuh"

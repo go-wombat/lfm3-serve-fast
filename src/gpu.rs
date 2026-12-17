@@ -1,5 +1,6 @@
 mod adapter;
 mod dspark;
+mod m85;
 pub mod nanbeige;
 mod voltron;
 use dspark::DSpark;
@@ -284,6 +285,7 @@ const WINDOW: usize = 256;
 const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
 pub const VOLTRON_13: &str = "Akahsizrr/voltron-1.3-mini";
+pub const VOLTRON_14: &str = "Akahsizrr/voltron-1.4-mini";
 #[derive(Default)]
 struct Checkpoint {
     prefix: Vec<u32>,
@@ -351,6 +353,7 @@ pub struct Engine {
     vocab: Buf,
     output: Option<Buf>,
     voltron: Option<voltron::Voltron>,
+    memory: Option<m85::Memory>,
     codes: Buf,
     scale: Buf,
     last: Buf,
@@ -429,15 +432,19 @@ impl Engine {
         } else {
             None
         };
-        let text_model = if voltron.is_some() {
-            "Akahsizrr/voltron-1.2-mini"
-        } else if f.name.as_deref() == Some(VOLTRON_13) {
-            if output.is_none() {
-                return Err("Voltron 1.3 Mini requires separate output weights".into());
-            }
-            VOLTRON_13
-        } else {
-            "lfm3-1.7b"
+        let text_model = match f.name.as_deref() {
+            _ if voltron.is_some() => "Akahsizrr/voltron-1.2-mini",
+            Some(VOLTRON_13) => VOLTRON_13,
+            Some(VOLTRON_14) => VOLTRON_14,
+            _ => "lfm3-1.7b",
+        };
+        if matches!(text_model, VOLTRON_13 | VOLTRON_14) && output.is_none() {
+            return Err(format!("{text_model} requires separate output weights").into());
+        }
+        let memory = match std::env::var_os("LFM3_M85") {
+            None => None,
+            Some(dir) if text_model == VOLTRON_14 => Some(m85::Memory::load(Path::new(&dir))?),
+            Some(_) => return Err("LFM3_M85 requires Voltron 1.4 Mini".into()),
         };
         check(unsafe { pack_vocabulary(output.as_ref().unwrap_or(&vocab).0, codes.0, scale.0) })?;
         Ok(Self {
@@ -449,6 +456,7 @@ impl Engine {
             vocab,
             output,
             voltron,
+            memory,
             codes,
             scale,
             last: Buf::load(f.tensor("output_norm", &[2048], 0)?)?,
@@ -695,6 +703,9 @@ impl Engine {
                 self.pos.0,
                 n,
             );
+            if let Some(m) = &self.memory {
+                m.apply(self, y, n, branch);
+            }
             return Ok(());
         }
         if !matches!(output_kind, Output::CacheOnly) {
@@ -702,6 +713,9 @@ impl Engine {
         }
         if let Output::Token = output_kind {
             self.score(work, n, 0);
+            if let Some(m) = &self.memory {
+                m.apply(self, y, 1, false);
+            }
         } else {
             advance(self.pos.0, n)
         }
@@ -767,6 +781,9 @@ impl Engine {
     fn token(&self) -> Result<u32> {
         unsafe { self.sample(self.scores.0, null_mut(), 1, false) };
         self.remember_ids(1);
+        if let Some(m) = &self.memory {
+            m.push(self.ids.0, 1);
+        }
         let mut id = 0;
         check(unsafe { read_id(self.ids.0, &mut id) })?;
         Ok(id)
@@ -783,6 +800,9 @@ impl Engine {
         }
         self.prepare(ids.len() + limit - 1, ids.len())?;
         self.set_sampling(sampling)?;
+        if let Some(m) = &self.memory {
+            m.begin(ids)?;
+        }
         let mut hit = None;
         let mut offset = 0;
         for (slot, checkpoint) in self.cache.checkpoints.iter_mut().enumerate() {

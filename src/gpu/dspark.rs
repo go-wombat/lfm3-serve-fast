@@ -47,7 +47,7 @@ pub(super) struct DSpark {
     _weights: Vec<Buf>,
     ptr: Vec<P>,
     work: Buf,
-    ids: Buf,
+    pub(super) ids: Buf,
     taps: Buf,
     pub(super) scores: Buf,
 }
@@ -327,6 +327,9 @@ impl Engine {
                     last = 2;
                 }
                 self.remember_ids(last);
+                if let Some(m) = &self.memory {
+                    m.push(self.ids.0, last);
+                }
                 for &id in &out[..last] {
                     if id == audio::EOS || !emit(id)? {
                         return Ok(());

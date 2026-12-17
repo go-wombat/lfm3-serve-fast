@@ -3,7 +3,7 @@ use super::{
     gguf::FileMap,
     gpu::{
         nanbeige::{self, Nanbeige},
-        Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13,
+        Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13, VOLTRON_14,
     },
     Result,
 };
@@ -346,7 +346,7 @@ impl Session<'_> {
         let remaining = context_size.saturating_sub(ids.len());
         let limit = match http::token_limit(&d) {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
-            None if model == VOLTRON_13 || model == nanbeige::MODEL => remaining,
+            None if matches!(model, VOLTRON_13 | VOLTRON_14 | nanbeige::MODEL) => remaining,
             None => 1024.min(remaining),
         };
         if ids.is_empty() || limit == 0 || limit > remaining {
