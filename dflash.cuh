@@ -653,3 +653,108 @@ extern "C" int df_run(const Model *m, Work *d, const B *taps, B *const *cache,
   return cudaPeekAtLastError();
 }
 } // namespace dflash
+
+namespace lfm_dflash {
+constexpr int vocab = 49152;
+
+// Each draft row retains the original softmax mass of its top 16 tokens.
+// The selector redistributes only that mass, conditional on the parent.
+struct Selection {
+  int candidates[15][32000];
+  float mass[15], edge[15][16][16];
+};
+
+__global__ void coverage(const float *scores, Selection *sel) {
+  int r = blockIdx.x, t = threadIdx.x;
+  scores += r * vocab;
+  const int *ids = sel->candidates[r] + shortlist_offset;
+  float peak = scores[ids[0]], total = 0;
+  for (int j = t; j < vocab; j += 256)
+    total += expf(scores[j] - peak);
+  total = sum(total);
+  float kept = warp_sum(t < 16 ? expf(scores[ids[t]] - peak) : 0.f);
+  if (!t) sel->mass[r] = logf(kept) - logf(total);
+}
+
+// Predecessors use target IDs. Successors and logits use compact draft IDs.
+__global__ void transitions(const B *pred, const B *succ, const B *proj,
+                            const float *scores, const int *map, const int *tokens,
+                            Selection *sel) {
+  int r = blockIdx.y, p = blockIdx.x, c = threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (!r && p) return;
+  int prev = r ? map[sel->candidates[r - 1][shortlist_offset + p]] : tokens[0];
+  int next = sel->candidates[r][shortlist_offset + c];
+  float dot = 0;
+  for (int j = lane; j < 256; j += 32)
+    dot += float(pred[prev * 256 + j]) * float(proj[r * 256 + j]) *
+           float(succ[next * 256 + j]);
+  dot = warp_sum(dot);
+  __shared__ float logits[16];
+  if (!lane) logits[c] = scores[r * vocab + next] + dot;
+  __syncthreads();
+  if (c) return;
+  float a = logits[lane % 16], peak = a;
+  for (int d = 8; d; d /= 2)
+    peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
+  float z = expf(a - peak);
+  for (int d = 8; d; d /= 2)
+    z += __shfl_xor_sync(~0u, z, d);
+  if (lane < 16) sel->edge[r][p][lane] = a - peak - logf(z) + sel->mass[r];
+}
+
+// Lane c owns child c of every open parent. A path includes the node itself.
+__global__ void expand(const Selection *sel, const int *map, int *tokens,
+                       unsigned short *paths) {
+  constexpr unsigned mask = 0xffff;
+  int c = threadIdx.x;
+  float frontier[15];
+  frontier[0] = sel->edge[0][0][c];
+  unsigned path = 1;
+  for (int node = 1; node < 16; node++) {
+    float best = frontier[0];
+    int slot = c;
+#pragma unroll
+    for (int p = 1; p < 15; p++) {
+      if (p < node && frontier[p] > best) {
+        best = frontier[p];
+        slot = p * 16 + c;
+      }
+    }
+    for (int d = 8; d; d /= 2) {
+      float other = __shfl_xor_sync(mask, best, d);
+      int idx = __shfl_xor_sync(mask, slot, d);
+      if (other > best || (other == best && idx < slot)) {
+        best = other;
+        slot = idx;
+      }
+    }
+    int parent = slot / 16, child = slot % 16;
+    unsigned ancestors = __shfl_sync(mask, path, parent);
+    int depth = __popc(ancestors);
+    if (c == node) {
+      path = ancestors | (1u << node);
+      tokens[node] = map[sel->candidates[depth - 1][shortlist_offset + child]];
+    }
+#pragma unroll
+    for (int p = 0; p < 15; p++) {
+      if (slot == p * 16 + c) frontier[p] = -INFINITY;
+      if (p == node) frontier[p] = best + sel->edge[depth][child][c];
+    }
+  }
+  paths[c] = path;
+}
+
+// Scores and selector projections start at the first prediction, after the anchor.
+extern "C" int lfm_df_select(const float *scores, const B *proj, const B *pred,
+                             const B *succ, const int *map, int *tokens,
+                             unsigned short *paths, Selection *sel) {
+  int *a = sel->candidates[0], *b = a + shortlist_offset;
+  select_rows<<<dim3(48, 15), 128, 0, stream>>>(scores, nullptr, b, vocab, vocab);
+  select_rows<<<dim3(6, 15), 128, 0, stream>>>(scores, b, a, 6144, vocab);
+  select_rows<<<dim3(1, 15), 128, 0, stream>>>(scores, a, b, 768, vocab);
+  coverage<<<15, 256, 0, stream>>>(scores, sel);
+  transitions<<<dim3(16, 15), 512, 0, stream>>>(pred, succ, proj, scores, map, tokens, sel);
+  expand<<<1, 16, 0, stream>>>(sel, map, tokens, paths);
+  return cudaPeekAtLastError();
+}
+} // namespace lfm_dflash
