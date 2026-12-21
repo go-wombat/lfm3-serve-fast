@@ -20,7 +20,7 @@ static bool fast_verify = false, fast_draft = false, nvfp4 = false;
 static bool tree_verify = false;
 static bool narrow_verify(int n) {
   // Keep the same rounding when a fork changes the next verification width.
-  return fast_verify && n >= (tree_verify ? 2 : 3);
+  return fast_verify && (n == 16 || (n <= 8 && n >= (tree_verify ? 2 : 3)));
 }
 static cudaStream_t stream;
 static cublasLtHandle_t blas;
@@ -665,10 +665,9 @@ prompt_algo(int rows, int k, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
 extern "C" int linear(const U *w, const B *x, B *y, B *scratch, int n, int k,
                       int rows, bool verifying) {
   if (verifying && narrow_verify(n) && rows % 16 == 0) {
-    if (k == 2048)
-      narrow<2048, 8><<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
-    else
-      narrow<7680, 8><<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
+    auto kernel = k == 2048 ? (n == 16 ? narrow<2048, 2> : narrow<2048, 1>)
+                            : (n == 16 ? narrow<7680, 2> : narrow<7680, 1>);
+    kernel<<<rows / 16, 256, 0, stream>>>(w, x, y, rows, n);
     return cudaPeekAtLastError();
   }
   if (verifying) {

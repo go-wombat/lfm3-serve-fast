@@ -1,13 +1,12 @@
-// Verify up to eight positions together. Eight warps split the reduction
-// over K and share one 16-row output tile. Weights keep their Q4 layout.
-template <int K, int W, bool Fused>
+// Each group covers eight positions. Both groups reuse the unpacked Q4 tile.
+template <int K, int W, bool Fused, int Groups>
 __device__ __forceinline__ void narrow_tile(const U *gate, const U *up,
                                             const B *x, B *y, int rows, int n) {
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4,
       t = lane % 4;
   // Pair the same eight channels of gate and up in one MMA tile.
   int row = blockIdx.x * (Fused ? 8 : 16) + g;
-  float c[4] = {};
+  float c[Groups][4] = {};
 #pragma unroll (K == 7680 ? 4 : 2)
   for (int j = warp; j < K / 32; j += W) {
     unsigned a[2][4];
@@ -41,22 +40,29 @@ __device__ __forceinline__ void narrow_tile(const U *gate, const U *up,
           }
       }
     }
-    const unsigned *f = (const unsigned *)(x + (g % n) * K + j * 32 + t * 4);
-    mma16816(c, a[0], f[0], f[1]);
-    mma16816(c, a[1], f[8], f[9]);
+#pragma unroll
+    for (int p = 0; p < Groups; p++) {
+      int pos = Groups == 1 ? g % n : g + 8 * p;
+      const unsigned *f = (const unsigned *)(x + pos * K + j * 32 + t * 4);
+      mma16816(c[p], a[0], f[0], f[1]);
+      mma16816(c[p], a[1], f[8], f[9]);
+    }
   }
-  __shared__ float4 sums[W][32];
-  sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+  __shared__ float4 sums[Groups][W][32];
+#pragma unroll
+  for (int p = 0; p < Groups; p++)
+    sums[p][warp][lane] = make_float4(c[p][0], c[p][1], c[p][2], c[p][3]);
   __syncthreads();
-  if (!warp) {
-    float4 s = sums[0][lane];
+  if (warp < Groups) {
+    float4 s = sums[warp][0][lane];
     for (int i = 1; i < W; i++) {
-      auto v = sums[i][lane];
+      auto v = sums[warp][i][lane];
       s.x += v.x;
       s.y += v.y;
       s.z += v.z;
       s.w += v.w;
     }
+    y += 8 * warp * rows;
     if constexpr (Fused) {
       // Preserve the BF16 rounding of both projections and SiLU.
       if (2 * t < n) {
@@ -80,20 +86,22 @@ __device__ __forceinline__ void narrow_tile(const U *gate, const U *up,
   }
 }
 
-template <int K, int W>
+template <int K, int Groups>
 __global__ void narrow(const U *w, const B *x, B *y, int rows, int n) {
-  narrow_tile<K, W, false>(w, nullptr, x, y, rows, n);
+  narrow_tile<K, 8, false, Groups>(w, nullptr, x, y, rows, n);
 }
 
+template <int Groups>
 __global__ void gate_up(const U *gate, const U *up, const B *x, B *y, int rows,
                         int n) {
-  narrow_tile<2048, 8, true>(gate, up, x, y, rows, n);
+  narrow_tile<2048, 8, true, Groups>(gate, up, x, y, rows, n);
 }
 
 extern "C" bool fused_ff(const U *gate, const U *up, const B *x, B *out, int n) {
   if (!narrow_verify(n))
     return false;
-  gate_up<<<7680 / 8, 256, 0, stream>>>(gate, up, x, out, 7680, n);
+  auto kernel = n == 16 ? gate_up<2> : gate_up<1>;
+  kernel<<<7680 / 8, 256, 0, stream>>>(gate, up, x, out, 7680, n);
   return true;
 }
 
@@ -218,13 +226,14 @@ __global__ void pickbest(const float *s, const int *ids, int *id, int *pos,
       *pos += n;
   }
 }
-// Score 16 vocabulary rows against up to eight positions. Four warps split K.
+// Share the decoded vocabulary tile across groups of eight positions.
+template <int Groups>
 __global__ void rank_mma(const U *codes, const float *scale, const B *x,
                          float *s, int n) {
   constexpr int W = 4;
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4,
       t = lane % 4, row = blockIdx.x * 16 + g;
-  float c[4] = {};
+  float c[Groups][4] = {};
   for (int j = warp * 16; j < 512; j += 16 * W) {
     unsigned short q[4];
     for (int h = 0; h < 2; h++)
@@ -241,17 +250,24 @@ __global__ void rank_mma(const U *codes, const float *scale, const B *x,
         a[i] =
             __byte_perm(0xbf80c040u, 0x40403f80u, 0x1010 + (z & 0x303) * 0x22);
       }
-      auto f = (const unsigned *)(x + (g % n) * 2048 + p * 512 + j + 2 * t);
-      mma16816(c, a, f[0], f[4]);
+#pragma unroll
+      for (int i = 0; i < Groups; i++) {
+        int pos = Groups == 1 ? g % n : g + 8 * i;
+        auto f = (const unsigned *)(x + pos * 2048 + p * 512 + j + 2 * t);
+        mma16816(c[i], a, f[0], f[4]);
+      }
     }
   }
-  __shared__ float4 sums[W][32];
-  sums[warp][lane] = make_float4(c[0], c[1], c[2], c[3]);
+  __shared__ float4 sums[Groups][W][32];
+#pragma unroll
+  for (int i = 0; i < Groups; i++)
+    sums[i][warp][lane] = make_float4(c[i][0], c[i][1], c[i][2], c[i][3]);
   __syncthreads();
-  if (!warp) {
-    float4 v = sums[0][lane];
+  if (warp < Groups) {
+    s += 8 * warp * 128000;
+    float4 v = sums[warp][0][lane];
     for (int i = 1; i < W; i++) {
-      auto u = sums[i][lane];
+      auto u = sums[warp][i][lane];
       v.x += u.x;
       v.y += u.y;
       v.z += u.z;
@@ -341,7 +357,8 @@ extern "C" void multihead(const U *w, const U *codes, const float *scale,
                           const B *x, float *s, int *tmp, int *id, int *pos,
                           int n) {
   if (fast_verify) {
-    rank_mma<<<8000, 128, 0, stream>>>(codes, scale, x, s, n);
+    auto kernel = n == 16 ? rank_mma<2> : rank_mma<1>;
+    kernel<<<8000, 128, 0, stream>>>(codes, scale, x, s, n);
   } else {
     switch (n) {
     case 2:
