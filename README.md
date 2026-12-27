@@ -2,6 +2,7 @@
 
 A fast Rust and CUDA inference server for [LiquidAI LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B),
 [LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B),
+[Minico M2.1 1.7B](https://huggingface.co/Mincofficial/Minico-M2.1-1.7B),
 Voltron [1.2](https://huggingface.co/Akahsizrr/voltron-1.2-mini)/[1.3](https://huggingface.co/Akahsizrr/voltron-1.3-mini) Mini,
 and [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) on NVIDIA GPUs.
 
