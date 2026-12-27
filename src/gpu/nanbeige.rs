@@ -315,6 +315,7 @@ impl Nanbeige {
         let s = sampling.unwrap_or(Sampling {
             temperature: 0.,
             top_p: 1.,
+            min_p: 0.,
             top_k: 1,
             penalty: 1.,
         });
@@ -351,6 +352,7 @@ impl Nanbeige {
                     s.temperature,
                     s.top_k,
                     s.top_p,
+                    s.min_p,
                     &rand::random(),
                     null_mut(),
                     1,

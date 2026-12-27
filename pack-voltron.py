@@ -1,4 +1,4 @@
-"""Pack Voltron 1.2, 1.3 or 1.4 Mini for the Rust engine, once per checkpoint.
+"""Pack Voltron Mini or Minico M2.1 for the Rust engine, once per checkpoint.
 
 Run in a conversion container with PyTorch, NumPy, safetensors and llama.cpp's
 libggml-base.so on LD_LIBRARY_PATH. The inference image needs none of these.
@@ -11,6 +11,11 @@ For 1.2, omit --version and include ngram_mmap/ with its six BF16 tables.
 For 1.4, use --version 1.4. To pack the optional memory separately, run
     python pack-voltron.py /weights --m85
 Then set LFM3_M85=/weights/transmute_m85 when starting the engine.
+
+    hf download Mincofficial/Minico-M2.1-1.7B model.safetensors tokenizer.json chat_template.jinja --local-dir /weights
+    python pack-voltron.py /weights --minico
+
+Use /weights/minico.gguf with the original Minico tokenizer and template.
 """
 
 import argparse
@@ -51,16 +56,20 @@ def pack_memory(path):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("root", type=Path)
-parser.add_argument("--version", choices=("1.2", "1.3", "1.4"), default="1.2")
+choice = parser.add_mutually_exclusive_group()
+choice.add_argument("--version", choices=("1.2", "1.3", "1.4"), default="1.2")
+choice.add_argument("--minico", action="store_true", help="pack Minico M2.1 1.7B")
 parser.add_argument("--m85", action="store_true", help="pack only the Voltron 1.4 memory")
 args = parser.parse_args()
 root = args.root
 if args.m85:
+    if args.minico:
+        parser.error("--m85 is only available for Voltron")
     pack_memory(root / "transmute_m85")
     raise SystemExit
 d = root / "ngram_mmap"
 banks = ()
-if args.version == "1.2":
+if not args.minico and args.version == "1.2":
     meta = torch.load(d / "dense_meta.pt", weights_only=True)
     banks = zip(meta["configs"], meta["dense_state_dicts"])
 torch.set_num_threads(3)
@@ -75,7 +84,7 @@ quant.argtypes = [
     c.c_void_p,
 ]
 quant.restype = c.c_size_t
-out = open(root / "voltron.gguf", "xb")
+out = open(root / ("minico.gguf" if args.minico else "voltron.gguf"), "xb")
 base = 65536
 out.seek(base)
 entries = []
@@ -184,8 +193,8 @@ header = (
     + arch
     + string("general.name")
     + struct.pack("<I", 8)
-    + string(f"Akahsizrr/voltron-{args.version}-mini")
-    + string("voltron.padding")
+    + string("Mincofficial/Minico-M2.1-1.7B" if args.minico else f"Akahsizrr/voltron-{args.version}-mini")
+    + string("minico.padding" if args.minico else "voltron.padding")
     + struct.pack("<I", 8)
 )
 pad = base - len(header) - 8 - sum(map(len, entries))

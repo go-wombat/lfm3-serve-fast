@@ -3,7 +3,7 @@ use super::{
     gguf::FileMap,
     gpu::{
         nanbeige::{self, Nanbeige},
-        Engine, LayerLoop, Sampling, LIMIT, VOLTRON_13, VOLTRON_14,
+        Engine, LayerLoop, Sampling, LIMIT, MINICO, VOLTRON_13, VOLTRON_14,
     },
     Result,
 };
@@ -43,18 +43,20 @@ fn sampling(d: &Value, model: &str, tools: bool) -> Result<Option<Sampling>> {
             .ok_or("expected numeric sampling parameter")? as f32)
     };
     let nanbeige = model == nanbeige::MODEL;
+    let minico = model == MINICO;
     let temperature = number(
         "temperature",
         match model {
             nanbeige::MODEL if tools => 1.,
-            nanbeige::MODEL => 0.6,
+            nanbeige::MODEL | MINICO => 0.6,
             audio::MODEL => 0.,
             _ => 0.1,
         },
     )?;
-    let top_p = number("top_p", if nanbeige { 0.95 } else { 1. })?;
+    let top_p = number("top_p", if nanbeige || minico { 0.95 } else { 1. })?;
+    let min_p = if minico { number("min_p", 0.05)? } else { 0. };
     // Explicit temperature zero keeps the original unpenalized greedy path.
-    let general = !nanbeige && model != audio::MODEL && temperature > 0.;
+    let general = !nanbeige && !minico && model != audio::MODEL && temperature > 0.;
     let penalty = number("repetition_penalty", if general { 1.1 } else { 1. })?;
     let default_k = if nanbeige {
         20
@@ -70,6 +72,7 @@ fn sampling(d: &Value, model: &str, tools: bool) -> Result<Option<Sampling>> {
     };
     if !(0.0..=2.0).contains(&temperature)
         || !(0.0..=1.0).contains(&top_p)
+        || !(0.0..=1.0).contains(&min_p)
         || !penalty.is_finite()
         || penalty <= 0.
         || k < -1
@@ -80,6 +83,7 @@ fn sampling(d: &Value, model: &str, tools: bool) -> Result<Option<Sampling>> {
     Ok((temperature > 0. || penalty != 1.).then_some(Sampling {
         temperature,
         top_p,
+        min_p,
         top_k,
         penalty,
     }))
@@ -268,10 +272,11 @@ impl Session<'_> {
             tools.retain(|t| t["function"]["name"] == choice["function"]["name"])
         }
         let forced = choice == "required" || choice.is_object();
-        let think = !forced
-            && d["chat_template_kwargs"]["enable_thinking"]
-                .as_bool()
-                .unwrap_or(self.audio.is_none());
+        let enable_thinking = d["chat_template_kwargs"]["enable_thinking"]
+            .as_bool()
+            .unwrap_or(self.audio.is_none());
+        // Minico's template maps disabled thinking to low effort and still opens <think>.
+        let think = !forced && (model == MINICO || enable_thinking);
         let mut prefix = String::new();
         if forced {
             if tools.is_empty() {
@@ -330,13 +335,24 @@ impl Session<'_> {
             messages=>Serde(&messages), tools=>Serde(&tools), bos_token=>"<|startoftext|>",
             add_generation_prompt=>true, enable_thinking=>think
         };
-        if model == nanbeige::MODEL {
+        if model == MINICO {
+            let effort = d["reasoning_effort"]
+                .as_str()
+                .or_else(|| d["chat_template_kwargs"]["reasoning_effort"].as_str())
+                .unwrap_or(if enable_thinking { "medium" } else { "low" });
+            args = context! { reasoning_effort=>effort, ..args };
+        } else if model == nanbeige::MODEL {
             let preserve = d["chat_template_kwargs"]["preserve_thinking"]
                 .as_bool()
                 .unwrap_or(!tools.is_empty());
             args = context! { preserve_thinking=>preserve, ..args };
         }
-        let text = self.env.get_template("chat")?.render(args)? + &prefix + marker;
+        let mut text = self.env.get_template("chat")?.render(args)?;
+        if model == MINICO && forced {
+            text.push_str("</think>\n");
+        }
+        text.push_str(&prefix);
+        text.push_str(marker);
         let mut ids = self.tok.encode(&text)?;
         let audio = self
             .audio
@@ -346,7 +362,9 @@ impl Session<'_> {
         let remaining = context_size.saturating_sub(ids.len());
         let limit = match http::token_limit(&d) {
             Some(n) => usize::try_from(n.as_u64().ok_or("invalid token limit")?)?,
-            None if matches!(model, VOLTRON_13 | VOLTRON_14 | nanbeige::MODEL) => remaining,
+            None if matches!(model, MINICO | VOLTRON_13 | VOLTRON_14 | nanbeige::MODEL) => {
+                remaining
+            }
             None => 1024.min(remaining),
         };
         if ids.is_empty() || limit == 0 || limit > remaining {

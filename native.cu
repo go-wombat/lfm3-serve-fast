@@ -358,7 +358,7 @@ extern "C" void remember(const int *ids, int n, int *seen) {
 struct TextDraws { float values[8]; };
 __global__ void sample_text_kernel(const float *scores, const int *ids, int *out,
                                    const int *seen, float penalty, float temp,
-                                   int k, float p, TextDraws draws, const int *proposals,
+                                   int k, float p, float min_p, TextDraws draws, const int *proposals,
                                    bool branch) {
   int row = blockIdx.x;
   bool sibling = branch && row + 1 == gridDim.x;
@@ -367,6 +367,7 @@ __global__ void sample_text_kernel(const float *scores, const int *ids, int *out
   out += row;
   using Sort = cub::BlockRadixSort<float,128,1,int>;
   __shared__ Sort::TempStorage tmp;
+  __shared__ float best;
   __shared__ float prob[128];
   __shared__ int tokens[128];
   int t = threadIdx.x, id[1] = {ids[t]};
@@ -380,28 +381,36 @@ __global__ void sample_text_kernel(const float *scores, const int *ids, int *out
   }
   float key[1] = {x};
   Sort(tmp).SortDescending(key,id);
+  if (temp == 0) {
+    if (!t) *out = id[0];
+    return;
+  }
+  if (!t) best = key[0];
+  __syncthreads();
+  // Compute relative masses across the block before the ordered top-p scan.
   tokens[t] = id[0];
-  prob[t] = key[0];
+  prob[t] = t < k ? expf((key[0]-best)/temp) : 0.f;
   __syncthreads();
   if (t) return;
-  if (temp == 0) { *out = tokens[0]; return; }
-  float best = prob[0], total = 0;
+  float total = 0;
+  int keep = 1;
   for (int i=0;i<k;i++) {
-    total += expf((prob[i]-best)/temp);
+    if (prob[i] >= min_p) keep = i+1;
+    total += prob[i];
     prob[i] = total;
   }
   int last = 0;
-  while (last+1 < k && prob[last] < p*total) ++last;
+  while (last+1 < keep && prob[last] < p*total) ++last;
   float target = draws.values[sibling ? 1 : row]*prob[last];
   int i = 0;
   while (i < last && prob[i] <= target) ++i;
   *out = tokens[i];
 }
 extern "C" void sample_text(const float *scores, const int *ids, int *out,
-                            const int *seen, float penalty, float temp, int k, float p,
+                            const int *seen, float penalty, float temp, int k, float p, float min_p,
                             const TextDraws *draws, const int *proposals, int rows, bool branch) {
   sample_text_kernel<<<rows,128,0,stream>>>(scores,ids+shortlist_offset,out,seen,
-                                           penalty,temp,k,p,*draws,proposals,branch);
+                                           penalty,temp,k,p,min_p,*draws,proposals,branch);
 }
 struct AudioTokens { unsigned ids[8]; };
 __global__ void mask_audio(float *s, AudioTokens tokens, int count) {

@@ -78,6 +78,7 @@ extern "C" {
         temp: f32,
         k: i32,
         p: f32,
+        min_p: f32,
         draws: *const [f32; 8],
         proposals: P,
         rows: i32,
@@ -284,6 +285,7 @@ const CHUNK: usize = 1024;
 const WINDOW: usize = 256;
 const RING: usize = CHUNK + WINDOW;
 pub const LIMIT: usize = 131072;
+pub const MINICO: &str = "Mincofficial/Minico-M2.1-1.7B";
 pub const VOLTRON_13: &str = "Akahsizrr/voltron-1.3-mini";
 pub const VOLTRON_14: &str = "Akahsizrr/voltron-1.4-mini";
 #[derive(Default)]
@@ -302,6 +304,7 @@ enum Output {
 pub struct Sampling {
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub top_k: i32,
     pub penalty: f32,
 }
@@ -436,6 +439,7 @@ impl Engine {
             _ if voltron.is_some() => "Akahsizrr/voltron-1.2-mini",
             Some(VOLTRON_13) => VOLTRON_13,
             Some(VOLTRON_14) => VOLTRON_14,
+            Some(MINICO) => MINICO,
             _ => "lfm3-1.7b",
         };
         if matches!(text_model, VOLTRON_13 | VOLTRON_14) && output.is_none() {
@@ -761,6 +765,7 @@ impl Engine {
                 s.temperature,
                 s.top_k,
                 s.top_p,
+                s.min_p,
                 &rand::random(),
                 proposals,
                 rows as i32,
